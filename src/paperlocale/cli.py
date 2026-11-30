@@ -413,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     text_repair.add_argument("--min-font-size", type=float,
                              help="显式允许多行修复按0.1pt缩小到此下限；默认保持字号")
 
-    accept = subparsers.add_parser("accept", help="记录人工逐页视觉验收")
+    accept = subparsers.add_parser("accept", help="可选：记录人工逐页视觉验收")
     accept.add_argument("--run-dir", type=Path, required=True)
     accept.add_argument("--reviewed-by", required=True)
     accept.add_argument("--expected-rendered-sha256", help="复核者实际审阅的候选 PDF 的 SHA-256")
@@ -682,8 +682,7 @@ def _execute(args: argparse.Namespace) -> int:
                 skipped = coverage.get('user_skipped_segments', []) + coverage.get('user_skipped_blocks', [])
                 if skipped:
                     print(f"注意：用户选择保留原文的片段有 {len(skipped)} 个；这是部分翻译，详见 translation_coverage.json。")
-            # 用户改稿属于新版候选。保留之前的正式导出，直到复核者明确
-            # 验收这版并选择保存位置；关闭 App 后再继续也遵守同一边界。
+            # 改稿通过机器检查后仍保存在运行目录，供用户选择导出位置，避免覆盖已导出的译文。
             keep_local = args.no_export or bool(result.get('manual_revisions'))
             if result["status"] == "rendered" and args.no_qa:
                 from .workflow import _verify_rendered_pdf
@@ -693,15 +692,12 @@ def _execute(args: argparse.Namespace) -> int:
                 emit_progress("完成（未运行 QA）", 1)
                 return 0
             if keep_local:
-                print(f'候选 PDF 保存在运行目录：{result["rendered_pdf"]}')
-                emit_progress("完成（待人工验收）", 1)
-                return 0
-            exported = export_run_pdf(root)
-            if result["status"] == "accepted":
-                print(f"已验收 PDF 已保存到：{exported}")
+                from .workflow import _verify_rendered_pdf
+                translated = _verify_rendered_pdf(result)
             else:
-                print(f"候选 PDF 已保存到：{exported}；仍需逐页视觉验收")
-            emit_progress("完成（待人工验收）", 1)
+                translated = export_run_pdf(root)
+            print(f"翻译完成，机器检查通过。译文 PDF：{translated}")
+            emit_progress("完成", 1)
             return 0
         if args.import_cache_from:
             raise ValueError("缓存导入只支持段落模式")
@@ -722,17 +718,16 @@ def _execute(args: argparse.Namespace) -> int:
             restore_vectors=args.restore_source_vectors,
             contract_repair=args.contract_repair,
         )
-        if final_manifest["status"] == "qa_generated" and not args.no_export:
-            exported = export_run_pdf(root)
-            comparisons = Path(str(final_manifest["qa_output_dir"])) / "comparisons"
-            if args.unattended:
-                print(f"无人值守翻译完成，候选 PDF 已保存到：{exported}")
-                print(f"机器 QA 逐页对照：{comparisons}")
-                print("候选 PDF 尚未人工视觉验收；请逐页检查后执行 paperlocale accept")
-            else:
-                print(f"候选 PDF 已保存到：{exported}")
-                print(f"运行已推进到机器 QA；请逐页检查：{comparisons}")
-                print("确认无误后执行 paperlocale accept，人工验收不会自动完成")
+        if final_manifest["status"] in {"qa_generated", "accepted"}:
+            from .progress import emit_progress
+            from .workflow import _verify_rendered_pdf
+
+            translated = (
+                _verify_rendered_pdf(final_manifest)
+                if args.no_export else export_run_pdf(root)
+            )
+            print(f"翻译完成，机器检查通过。译文 PDF：{translated}")
+            emit_progress("完成", 1)
         else:
             print(f"运行当前状态：{final_manifest['status']}")
         return 0

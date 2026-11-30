@@ -65,9 +65,13 @@ enum OpenAIProjectModels {
         }
     }
 
+    static func isValidAPIKey(_ apiKey: String) -> Bool {
+        !apiKey.isEmpty && apiKey.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
     static func request(apiKey: String) throws -> URLRequest {
         // 与翻译 Provider 使用相同的密钥格式。仅访问官方地址，并禁止跟随重定向。
-        guard !apiKey.isEmpty, apiKey.utf8.allSatisfy({ (33...126).contains($0) }) else {
+        guard isValidAPIKey(apiKey) else {
             throw RequestError.keyFormat
         }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
@@ -199,6 +203,18 @@ struct JobProgress: Decodable {
     let fraction: Double
     let completed: Int
     let total: Int
+
+    var displayStage: String {
+        switch stage {
+        case "机器 QA": return "正在运行机器检查"
+        case "完成", "完成（待人工验收）": return "翻译完成 · 机器检查通过"
+        case "完成（未运行 QA）": return "候选译文已生成 · 未运行机器检查"
+        default: return stage
+        }
+    }
+
+    // 页码留在实时状态栏，进程面板只为整项操作记录一次。
+    var phase: String { displayStage.components(separatedBy: " · 第 ")[0] }
 }
 
 // 与 Python workspaces.run_directory 使用完全相同的 UTF-8 路径摘要，避免同名 PDF 共用缓存。

@@ -11,10 +11,12 @@ import shutil
 import subprocess
 from collections import Counter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pymupdf as fitz
 from PIL import Image, ImageChops, ImageDraw
 from pypdf import PdfReader
+from .font_geometry import open_pdf_without_review_annotations, remove_review_annotations
 from .pdf_streams import content_parsing_budget, selected_content_operations
 
 PLACEHOLDER_RE = re.compile(r"\{v\d+\}|<style\s+id=|</style>", re.IGNORECASE)
@@ -53,7 +55,7 @@ def _canonical_page_geometry(source: Path, target: Path) -> list[dict]:
     from .font_geometry import open_source_pdf
 
     result = []
-    with fitz.open(source) as raw, open_source_pdf(source) as before, fitz.open(target) as after:
+    with open_pdf_without_review_annotations(source) as raw, open_source_pdf(source) as before, fitz.open(target) as after:
         for index, (a, b) in enumerate(zip(before, after)):
             normalized = raw[index].rotation != a.rotation
             if normalized:
@@ -235,25 +237,21 @@ def _vector_paint_count(page: object) -> int:
     )
 
 
-def _vector_objects(pdf_path: Path) -> list[list[dict[str, object]]]:
+def _vector_objects(document: fitz.Document) -> list[list[dict[str, object]]]:
     """读取每页矢量绘图的边界框与面积，用于定位数量减少的具体对象。"""
 
-    document = fitz.open(pdf_path)
     pages: list[list[dict[str, object]]] = []
-    try:
-        for page in document:
-            objects: list[dict[str, object]] = []
-            for drawing in page.get_drawings():
-                rectangle = fitz.Rect(drawing["rect"])
-                objects.append(
-                    {
-                        "bbox": [round(float(value), 3) for value in rectangle],
-                        "area": round(float(rectangle.get_area()), 3),
-                    }
-                )
-            pages.append(objects)
-    finally:
-        document.close()
+    for page in document:
+        objects: list[dict[str, object]] = []
+        for drawing in page.get_drawings():
+            rectangle = fitz.Rect(drawing["rect"])
+            objects.append(
+                {
+                    "bbox": [round(float(value), 3) for value in rectangle],
+                    "area": round(float(rectangle.get_area()), 3),
+                }
+            )
+        pages.append(objects)
     return pages
 
 
@@ -263,7 +261,7 @@ def _verified_inline_vector_moves(source_path, target_path, checks):
 
     removed, added = Counter(), Counter()
     source_used, target_used = set(), set()
-    with fitz.open(source_path) as source, fitz.open(target_path) as target:
+    with open_pdf_without_review_annotations(source_path) as source, fitz.open(target_path) as target:
         for check in checks:
             if not isinstance(check, dict) or not isinstance(check.get('strokes', []), list):
                 raise ValueError('Invalid inline vector ledger entry')
@@ -390,6 +388,18 @@ def _render(
     return images
 
 
+def _render_source(pdf_path, output_dir, *, dpi, pdftoppm_bin):
+    # Poppler 需要文件输入。只在存在批注时写短期副本，保留源页方向和
+    # Link 外观。报告的源文件路径、摘要及其他结构检查仍引用原 PDF。
+    with fitz.open(pdf_path) as document:
+        if remove_review_annotations(document):
+            with TemporaryDirectory(prefix="paperlocale-qa-") as scratch:
+                baseline = Path(scratch) / "source.pdf"
+                document.save(baseline, garbage=1, deflate=True)
+                return _render(baseline, output_dir, "source", dpi=dpi, pdftoppm_bin=pdftoppm_bin)
+    return _render(pdf_path, output_dir, "source", dpi=dpi, pdftoppm_bin=pdftoppm_bin)
+
+
 def _nonwhite_ratio(image: Image.Image) -> float:
     """估算页面非白像素比例，用于发现意外空白页。"""
 
@@ -475,7 +485,7 @@ def inspect_pdf_pair(
     canonical_source_geometry: bool = False,
     preservation_report: dict | None = None,
 ) -> dict[str, object]:
-    """生成机器报告和全部页面对照图；不以自动检查替代人工视觉确认。"""
+    """生成机器报告和可选人工核对用的全部页面对照图。"""
 
     source_path = source_pdf.expanduser().resolve()
     target_path = translated_pdf.expanduser().resolve()
@@ -496,8 +506,12 @@ def inspect_pdf_pair(
     warnings: list[str] = []
     pages: list[dict[str, object]] = []
     try:
-        source_vector_objects = _vector_objects(source_path)
-        target_vector_objects = _vector_objects(target_path)
+        with open_pdf_without_review_annotations(source_path) as before, fitz.open(target_path) as after:
+            # 两侧用同一页面内容基准统计，另记录译文批注泄漏，避免批注
+            # 外观抵消真正丢失的论文矢量图形。
+            errors.extend(f"译文第{number}页仍含非链接批注" for number in remove_review_annotations(after))
+            source_vector_objects = _vector_objects(before)
+            target_vector_objects = _vector_objects(after)
     except Exception as exc:  # noqa: BLE001  # PyMuPDF 对异常 PDF 的错误类型不固定。
         source_vector_objects = target_vector_objects = []
         warnings.append(f"矢量边界框无法提取：{exc}")
@@ -623,10 +637,9 @@ def inspect_pdf_pair(
             )
         pages.append(page_record)
 
-    source_images = _render(
+    source_images = _render_source(
         source_path,
         render_dir,
-        "source",
         dpi=dpi,
         pdftoppm_bin=pdftoppm_bin,
     )
@@ -695,7 +708,7 @@ def inspect_pdf_pair(
         "errors": errors,
         "warnings": warnings,
         "pages": pages,
-        "visual_inspection_required": True,
+        "visual_inspection_required": False,
         "visual_accepted": False,
     }
     report_path = root / "qa_report.json"

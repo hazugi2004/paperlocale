@@ -22,6 +22,21 @@ import Foundation
 import AppKit
 import PDFKit
 
+final class TestOpenAIKeyStore: OpenAIKeyStoring {
+    enum Failure: Error { case locked }
+    var key: String?
+    var saves = 0
+    var locked = false
+
+    func load() throws -> String? { key }
+    func save(_ key: String) throws {
+        if locked { throw Failure.locked }
+        self.key = key
+        saves += 1
+    }
+    func remove() throws { key = nil }
+}
+
 @main struct TestMain {
     @MainActor static func waitForLoad(_ job: TranslationJob, source: URL) async throws {
         for _ in 0..<300 {
@@ -83,7 +98,9 @@ import PDFKit
         let pdf = directory.appendingPathComponent("中文 source.pdf")
         createPDF(pdf, color: .white)
         try verifySourceIssueMarks(pdf)
-        let job = TranslationJob()
+        // 不读取或修改测试机器上的任何实际凭据。
+        let keychain = TestOpenAIKeyStore()
+        let job = TranslationJob(openAIKeyStore: keychain)
         precondition(job.provider == "codex-local")
         job.workspaceRoot = directory.appendingPathComponent("workspace").path
         let provider = NSItemProvider(contentsOf: pdf)!
@@ -100,6 +117,19 @@ import PDFKit
         for byte in record.utf8 { job.append(Data([byte])) }
         precondition(job.fraction == 0.5)
         precondition(job.stage == "翻译片段 · 2/4 段")
+        precondition(job.log.contains("翻译片段"))
+        let pageRecords = """
+        PAPERLOCALE_PROGRESS {"stage":"核对原文版面计划 · 第 1/2 页","fraction":0.61,"completed":0,"total":0}
+        PAPERLOCALE_PROGRESS {"stage":"核对原文版面计划 · 第 2/2 页","fraction":0.7,"completed":0,"total":0}
+        PAPERLOCALE_PROGRESS {"stage":"机器 QA","fraction":0.94,"completed":0,"total":0}
+        """
+        job.append(Data(pageRecords.utf8), final: true)
+        precondition(job.fraction == 0.94 && job.stage == "正在运行机器检查")
+        precondition(job.log.components(separatedBy: "核对原文版面计划").count == 2)
+        precondition(job.log.contains("正在运行机器检查") && !job.log.contains("PAPERLOCALE_PROGRESS"))
+        let finalRecord = #"PAPERLOCALE_PROGRESS {"stage":"完成","fraction":1,"completed":0,"total":0}"#
+        job.append(Data(finalRecord.utf8), final: true)
+        precondition(job.fraction == 1 && job.stage == "翻译完成 · 机器检查通过")
         let raw = #"{"error_id":"current","message":"error","solution":"retry","items":[{"source":"Original sentence.","pages":[1,2]}],"actions":[{"key":"q","label":"退出"}]}"#
         let report = try JSONDecoder().decode(RepairReport.self, from: Data(raw.utf8))
         precondition(report.items[0].pageLabel == "PDF 第 1, 2 页")
@@ -164,6 +194,26 @@ import PDFKit
         precondition(job.provider == "openai-api" && job.model == "official-model")
         precondition(job.baseURL.isEmpty && job.apiKey.isEmpty)
 
+        // 官方 API 设置只保存有效的窗口输入，重启后加载到同一官方服务。
+        job.apiKey = "invalid key"
+        precondition(!job.rememberOpenAIKey() && keychain.saves == 0)
+        job.apiKey = "test-only-official-key"
+        keychain.locked = true
+        precondition(!job.rememberOpenAIKey() && job.openAIKeychainIssue != nil && job.hasOpenAIAPIKey)
+        keychain.locked = false
+        precondition(job.rememberOpenAIKey() && job.hasRememberedOpenAIKey)
+        precondition(job.rememberOpenAIKey() && keychain.saves == 1)
+        let reopenedJob = TranslationJob(openAIKeyStore: keychain)
+        reopenedJob.loadRun(run)
+        try await waitForLoad(reopenedJob, source: pdf)
+        precondition(reopenedJob.apiKey == "test-only-official-key" && reopenedJob.hasRememberedOpenAIKey)
+        reopenedJob.provider = "openai-compatible"
+        reopenedJob.changeProvider()
+        precondition(reopenedJob.apiKey.isEmpty && !reopenedJob.hasOpenAIAPIKey)
+        precondition(keychain.key == "test-only-official-key")
+        job.forgetOpenAIKey()
+        precondition(job.apiKey.isEmpty && !job.hasRememberedOpenAIKey && keychain.key == nil)
+
         // PDF 内容相同但路径不同，也不能取得另一份论文的运行与验收记录。
         let another = directory.appendingPathComponent("another")
         try FileManager.default.createDirectory(at: another, withIntermediateDirectories: true)
@@ -188,7 +238,7 @@ import PDFKit
         precondition(job.review?.qaState == .notRun && job.review?.coverage?.isPartial == true)
         precondition(job.review?.coverage?.user_skipped_segments.first?.pages == [2])
 
-        // 缺失或旧报告允许阅读候选，只有报告、路径与两个文件哈希一致时才能提示待验收。
+        // 缺失或旧报告允许阅读候选，只有报告、路径与两个文件哈希一致时才完成机器检查。
         let reportURL = run.appendingPathComponent("qa_report.json")
         manifest["qa_report"] = reportURL.path
         manifest["status"] = "qa_generated"
@@ -196,6 +246,7 @@ import PDFKit
         let read = { try RunReview.read(in: run, source: pdf, sourceHash: sourceHash, cachedCandidateHash: candidateHash) }
         let missing = try read()
         precondition(missing?.review.qaState == .unavailable && missing?.review.candidate != nil)
+        precondition(missing?.review.qaState.isComplete == false)
         var qa: [String: Any] = ["source_pdf": pdf.path, "source_sha256": sourceHash,
             "translated_pdf": candidate.path, "translated_sha256": "old", "errors": []]
         try writeJSON(qa, to: reportURL)
@@ -204,7 +255,10 @@ import PDFKit
         qa["translated_sha256"] = candidateHash
         try writeJSON(qa, to: reportURL)
         let passed = try read()
-        precondition(passed?.review.qaState == .passed)
+        precondition(passed?.review.qaState == .passed && passed?.review.qaState.isComplete == true)
+        job.loadRun(run)
+        try await waitForLoad(job, source: pdf)
+        precondition(job.canExportCandidate)
         manifest["status"] = "accepted"
         manifest["accepted_by"] = "试用复核"
         try writeJSON(manifest, to: manifestURL)
@@ -220,7 +274,9 @@ import PDFKit
         precondition(replaced?.review.candidate == nil && replaced?.review.problem != nil)
 
         // 模拟磁盘写入失败时的结构化错误流；无需依赖 error_report.json 存在。
-        for byte in ("PAPERLOCALE_ERROR " + detailed + "\n").utf8 { job.append(Data([byte])) }
+        for byte in ("PAPERLOCALE_ERROR " + detailed).utf8 { job.append(Data([byte])) }
+        job.append(Data(), final: true)
+        precondition(job.log.contains("运行出错：未通过") && !job.log.contains("PAPERLOCALE_ERROR"))
         job.showCurrentError()
         precondition(job.repairReport?.error_id == "new")
         let cross = WorkspacePaths.runDirectory(pdf: "/Users/Shared/论文 source.pdf", root: "/Users/Shared/paperlocale")

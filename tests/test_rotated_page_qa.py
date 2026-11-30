@@ -6,8 +6,9 @@ import unittest
 
 import pymupdf as fitz
 
-from paperlocale.font_geometry import open_source_pdf
+from paperlocale.font_geometry import open_source_pdf, verify_canonical_source_pixels
 from paperlocale.qa import inspect_pdf_pair
+from paperlocale.safe_text import prepare_source_layer
 from paperlocale.source_layout import verify_unchanged
 from paperlocale.workflow import initialize_run, load_manifest, qa_run, save_manifest
 
@@ -71,6 +72,30 @@ class RotatedPageQaTests(unittest.TestCase):
                 report = inspect_pdf_pair(source_pdf=source, translated_pdf=wrong,
                     output_dir=root/'qa', dpi=72, canonical_source_geometry=True)
                 self.assertTrue(any(expected in error for error in report['errors']))
+
+    def test_rotated_source_layer_omits_reviews_and_keeps_link_and_figure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / 'source.pdf', root / 'clean.pdf'
+            with fitz.open() as document:
+                page = document.new_page(width=200, height=300)
+                page.draw_rect((20, 20, 170, 70), fill=(.9, .9, .9))
+                page.insert_text((30, 40), 'Figure 1')
+                page.insert_link({'kind': fitz.LINK_URI, 'from': fitz.Rect(30, 28, 90, 45),
+                                  'uri': 'https://example.org/figure'})
+                page.add_highlight_annot((28, 27, 85, 44))
+                page.add_text_annot((102, 30), 'Reviewer note')
+                page.set_rotation(90)
+                document.save(source)
+            source_bytes = source.read_bytes()
+            verify_canonical_source_pixels(source)
+            target.write_bytes(prepare_source_layer(source, [], [], []))
+            self.assertTrue(verify_unchanged(source, target, [])['pages'][0]['outside_pixels_equal'])
+            with fitz.open(source) as original, fitz.open(target) as clean:
+                self.assertEqual(original[0].get_links(), clean[0].get_links())
+                self.assertEqual([type_ for _, type_, _ in clean[0].annot_xrefs()], [fitz.PDF_ANNOT_LINK])
+                self.assertEqual(len(clean[0].get_drawings()), 1)
+            self.assertEqual(source.read_bytes(), source_bytes)
 
     def test_legacy_qa_keeps_raw_box_contract(self):
         with tempfile.TemporaryDirectory() as directory:

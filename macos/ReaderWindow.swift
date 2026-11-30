@@ -11,15 +11,14 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
     @StateObject private var reader = PDFReader()
     @ViewState private var showSettings = false
     @ViewState private var showReview = false
-    @ViewState private var showDiagnostics = false
+    @ViewState private var showProgress = false
     @ViewState private var showSearch = false
     @ViewState private var searchText = ""
     @ViewState private var searchSubmitted = false
     @ViewState private var pageText = "1"
     @ViewState private var preferredArrangement = ReadingArrangement.comparison
     @ViewState private var narrowArrangement: ReadingArrangement?
-    @ViewState private var acceptance: AcceptanceRequest?
-    @ViewState private var afterRepair: RepairDestination?
+    @ViewState private var settingsAfterRepair = false
     @FocusState private var searchFocused: Bool
     @FocusState private var pageFocused: Bool
 
@@ -54,7 +53,7 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
                         .frame(width: 276)
                 }
             }
-            if showDiagnostics && hasSource { diagnostics }
+            if showProgress && hasSource { progressPanel }
             Divider()
             footer
         }
@@ -69,13 +68,14 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
         }
         .sheet(isPresented: $showSettings) { TranslationSettings(job: job) }
         .sheet(item: $job.repairReport, onDismiss: finishRepair) { report in
-            RepairWorkbench(job: job, initialReport: report, openSettings: { leaveRepair(for: .settings) },
-                            openAcceptance: { leaveRepair(for: .acceptance) })
+            RepairWorkbench(job: job, initialReport: report, openSettings: {
+                settingsAfterRepair = true
+                job.repairReport = nil
+            })
         }
         .sheet(item: $job.candidateRevision) { request in
             ManualRevisionWorkbench(job: job, request: request, pages: [request.page])
         }
-        .sheet(item: $acceptance) { request in AcceptanceSheet(job: job, request: request) }
         .onAppear {
             AppDelegate.job = job
             reader.load(source: job.sourceDocument, candidate: job.candidateDocument)
@@ -124,22 +124,10 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
         reader.locateSourceIssue(page: page, regions: regions)
     }
 
-    private func leaveRepair(for destination: RepairDestination) {
-        afterRepair = destination
-        job.repairReport = nil
-    }
-
     private func finishRepair() {
-        let next = afterRepair
-        afterRepair = nil
-        switch next {
-        case .settings: showSettings = true
-        case .acceptance:
-            if job.review?.qaState == .passed, let hash = job.review?.manifest.rendered_sha256 {
-                acceptance = AcceptanceRequest(hash: hash)
-            }
-        case nil: break
-        }
+        guard settingsAfterRepair else { return }
+        settingsAfterRepair = false
+        showSettings = true
     }
 
     private var header: some View {
@@ -193,15 +181,12 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
                 Button("为原文新建运行") { job.newRun() }.buttonStyle(.borderedProminent)
             } else if hasCandidate, let review = job.review {
                 switch review.qaState {
-                case .passed:
-                    Button("记录人工验收") {
-                        if let hash = review.manifest.rendered_sha256 {
-                            acceptance = AcceptanceRequest(hash: hash)
-                        }
-                    }.buttonStyle(.borderedProminent).disabled(job.isBusy)
-                case .accepted:
+                case .passed, .accepted:
                     if let output = review.exported {
-                        Button("显示已验收译文") { NSWorkspace.shared.activateFileViewerSelecting([output]) }
+                        Button("显示已保存译文") { NSWorkspace.shared.activateFileViewerSelecting([output]) }
+                    } else {
+                        Button("保存译文…", action: job.exportCandidateAs)
+                            .buttonStyle(.borderedProminent).disabled(job.isBusy || !job.canExportCandidate)
                     }
                 case .failed where job.diagnostic != nil:
                     Button("查看失败原因", action: job.showCurrentError).buttonStyle(.borderedProminent)
@@ -209,7 +194,7 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
                     if review.manifest.status != .accepted {
                         Button("运行机器检查", action: job.checkCandidate).buttonStyle(.borderedProminent).disabled(job.isBusy)
                     } else {
-                        Button("查看验收记录") { showReview = true }
+                        Button("查看检查记录") { showReview = true }
                     }
                 }
             } else if job.diagnostic != nil {
@@ -385,27 +370,27 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
                 }
                 Button("详情", action: job.showCurrentError).buttonStyle(.borderless)
             } else if hasSource {
-                Button("诊断") { showDiagnostics = true }.buttonStyle(.borderless)
+                Button("进程") { showProgress = true }.buttonStyle(.borderless)
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 7)
         .background(Color.orange.opacity(0.08))
     }
 
-    private var diagnostics: some View {
+    private var progressPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
             HStack {
-                Text("诊断").font(.subheadline.weight(.semibold))
+                Text("进程").font(.subheadline.weight(.semibold))
                 Spacer()
                 Button("打开运行目录") { NSWorkspace.shared.open(job.runDirectory) }
                     .disabled(job.review == nil && job.diagnostic == nil)
-                Button { showDiagnostics = false } label: { Image(systemName: "xmark") }
-                    .accessibilityLabel("收起诊断")
+                Button { showProgress = false } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("收起进程")
             }.padding(.horizontal, 14)
             ScrollView {
-                Text(job.log.isEmpty ? (job.diagnostic?.message ?? "当前没有任务日志。") : job.log)
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                Text(job.log.isEmpty ? (job.diagnostic?.message ?? "当前没有进程记录。") : job.log)
+                    .font(.callout).lineSpacing(3).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
             }.frame(height: 114)
         }.padding(.bottom, 7)
@@ -425,7 +410,7 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
             }
             Spacer()
             if job.diagnostic != nil {
-                Button("查看诊断详情", action: job.showCurrentError).buttonStyle(.borderless)
+                Button("查看问题详情", action: job.showCurrentError).buttonStyle(.borderless)
             }
             if let output = job.review?.exported {
                 Button {
@@ -435,8 +420,8 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
                 }.help(output.path).buttonStyle(.borderless)
             }
             if hasSource {
-                Button { showDiagnostics.toggle() } label: {
-                    Label("诊断", systemImage: showDiagnostics ? "chevron.down" : "chevron.up")
+                Button { showProgress.toggle() } label: {
+                    Label("进程", systemImage: showProgress ? "chevron.down" : "chevron.up")
                 }.buttonStyle(.borderless)
             }
         }
@@ -458,9 +443,8 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
             switch review.qaState {
             case .notRun: return prefix + "候选译文 · 未运行机器检查"
             case .failed: return prefix + "机器检查未通过"
-            case .passed: return prefix + "机器检查通过 · 待人工验收"
-            case .accepted: return prefix + "已人工验收"
-            case .unavailable: return prefix + "机器检查或验收记录不可用"
+            case .passed, .accepted: return prefix + "翻译完成 · 机器检查通过"
+            case .unavailable: return prefix + "机器检查记录不可用"
             }
         }
         if job.review != nil { return "可从原断点继续" }
@@ -470,19 +454,17 @@ private typealias ViewState<Value> = SwiftUI.State<Value>
     private var statusIcon: String {
         if job.checkingRun || job.loadingPDF { return "hourglass" }
         if job.runProblem != nil || job.diagnostic != nil || job.review?.qaState == .failed { return "exclamationmark.circle" }
-        if job.review?.qaState == .accepted { return "checkmark.seal.fill" }
+        if job.review?.qaState.isComplete == true { return "checkmark.seal.fill" }
         if hasCandidate { return "doc.on.doc" }
         return "doc"
     }
 
     private var statusColor: Color {
         if job.runProblem != nil || job.diagnostic != nil || job.review?.qaState == .failed { return .orange }
-        if job.review?.qaState == .accepted { return .green }
+        if job.review?.qaState.isComplete == true { return .green }
         return .secondary
     }
 }
-
-private enum RepairDestination { case settings, acceptance }
 
 private struct TranslationSettings: View {
     @ObservedObject var job: TranslationJob
@@ -524,10 +506,11 @@ private struct TranslationSettings: View {
                             LabeledContent("API 地址", value: "api.openai.com")
                             Text("请选择支持 Responses API 结构化输出的模型。开始翻译后，待译文本会发送到 OpenAI，并按 API 用量计费。")
                                 .font(.caption).foregroundStyle(.secondary)
+                            openAIKeyFields
                         } else {
                             TextField("API 地址", text: $job.baseURL).disabled(job.hasRecordedProvider)
+                            SecureField("API 密钥（仅本次使用）", text: $job.apiKey)
                         }
-                        SecureField("API 密钥（仅本次使用）", text: $job.apiKey)
                     }
                 }
                 Section("输出与检查") {
@@ -568,7 +551,13 @@ private struct TranslationSettings: View {
             Divider()
             HStack {
                 Spacer()
-                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+                if job.provider == "openai-api", job.openAIKeychainIssue != nil,
+                   OpenAIProjectModels.isValidAPIKey(job.apiKey) {
+                    Button("仅本次使用") { dismiss() }
+                }
+                Button("完成") {
+                    if job.rememberOpenAIKey() { dismiss() }
+                }.keyboardShortcut(.defaultAction)
             }.padding(14)
         }
         .frame(width: 550, height: 555)
@@ -577,6 +566,18 @@ private struct TranslationSettings: View {
             job.loadOpenAIModels(automatically: true)
         }
         .onDisappear { if initialCLI != job.cli { job.saveCLIPath() } }
+    }
+
+    @ViewBuilder private var openAIKeyFields: some View {
+        SecureField("API 密钥", text: $job.apiKey)
+        LabeledContent("密钥记忆", value: job.hasRememberedOpenAIKey
+            ? "已保存在 macOS 钥匙串" : "点「完成」后保存到 macOS 钥匙串")
+        if job.hasRememberedOpenAIKey {
+            Button("忘记已保存的密钥", action: job.forgetOpenAIKey)
+        }
+        if let issue = job.openAIKeychainIssue {
+            Text(issue).font(.caption).foregroundStyle(.orange)
+        }
     }
 
     @ViewBuilder private var openAIModelPicker: some View {
@@ -596,7 +597,7 @@ private struct TranslationSettings: View {
         }
         switch job.openAIModelState {
         case .idle:
-            Text("输入 API 密钥后获取模型列表，也可使用 App 启动环境中的 OPENAI_API_KEY。")
+            Text("使用已保存的密钥或输入新密钥后获取模型列表。App 也支持启动环境中的 OPENAI_API_KEY。")
                 .font(.caption).foregroundStyle(.secondary)
         case .loading:
             ProgressView("正在获取项目模型…").controlSize(.small)
@@ -663,24 +664,19 @@ private struct ReviewPanel: View {
     }
 
     @ViewBuilder private func status(_ review: RunReview) -> some View {
-        let state = review.qaState
-        switch state {
+        switch review.qaState {
         case .notRun: Label("未运行机器检查", systemImage: "clock")
         case .failed: Label("机器检查未通过", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-        case .passed:
-            Label("待人工验收", systemImage: "checklist")
-            Text("请逐页对照原文和候选译文，核对图表、公式与科学表达。")
-                .font(.caption).foregroundStyle(.secondary)
-        case .accepted:
-            Label("已人工验收", systemImage: "checkmark.seal").foregroundStyle(.green)
-            if let reviewer = review.report?.visual_reviewed_by {
-                Text("复核者 \(reviewer)").font(.caption).textSelection(.enabled)
-            }
-            if let date = review.report?.visual_reviewed_at {
-                Text(date).font(.caption).foregroundStyle(.secondary)
+        case .passed, .accepted:
+            Label("机器检查通过", systemImage: "checkmark.seal").foregroundStyle(.green)
+            if review.qaState == .accepted, let reviewer = review.report?.visual_reviewed_by {
+                Text("历史复核者 \(reviewer)").font(.caption).textSelection(.enabled)
+                if let date = review.report?.visual_reviewed_at {
+                    Text(date).font(.caption).foregroundStyle(.secondary)
+                }
             }
         case .unavailable:
-            Label("检查或验收记录不可用", systemImage: "exclamationmark.circle")
+            Label("机器检查记录不可用", systemImage: "exclamationmark.circle")
             Text("请核对运行目录中的报告及其对应的候选 PDF。").font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -742,53 +738,5 @@ private struct ReviewPanel: View {
         } else {
             Text(item.text).font(.caption).lineLimit(4).help(item.text)
         }
-    }
-}
-
-private struct AcceptanceRequest: Identifiable {
-    let hash: String
-    var id: String { hash }
-}
-
-private struct AcceptanceSheet: View {
-    @ObservedObject var job: TranslationJob
-    let request: AcceptanceRequest
-    @Environment(\.dismiss) private var dismiss
-    @ViewState private var reviewer = ""
-    @ViewState private var confirmed = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Text("记录人工验收").font(.title2.weight(.semibold))
-            Text(URL(fileURLWithPath: job.pdf).lastPathComponent).font(.callout).foregroundStyle(.secondary)
-                .lineLimit(2).truncationMode(.middle)
-            if job.review?.coverage?.isPartial == true {
-                Label("此候选含保留原文的部分。验收后仍会标为部分翻译。", systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.orange)
-            }
-            if let warnings = job.review?.report?.warnings, !warnings.isEmpty {
-                Text("机器检查报告有 \(warnings.count) 条警告。").foregroundStyle(.secondary)
-            }
-            TextField("复核者", text: $reviewer).textFieldStyle(.roundedBorder)
-                .accessibilityLabel("复核者")
-            Toggle("我已逐页检查这份候选译文", isOn: $confirmed)
-            HStack {
-                Text(job.outputPDF.isEmpty ? "译文保存到原 PDF 所在目录" : job.outputPDF)
-                    .foregroundStyle(.secondary).font(.caption).lineLimit(2).truncationMode(.middle)
-                Spacer()
-                Button("保存到…") { job.selectOutput() }
-            }
-            Divider()
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("确认并记录") {
-                    job.recordAcceptance(reviewer: reviewer, expectedHash: request.hash)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                .disabled(!confirmed || reviewer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }.padding(20).frame(width: 445)
     }
 }

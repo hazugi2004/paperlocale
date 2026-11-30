@@ -85,16 +85,62 @@ def restore_default_color_spaces(page, source_page):
     """删除引擎会清理隐式使用的默认色彩空间；恢复源定义而非重配颜色。
 
     DeviceCMYK/RGB/Gray 绘制命令并不显式引用 Default* 名称，但仍受它们
-    控制。删除这些资源会让保留的引文、图标变色。源对象编号在当前工作流
-    中保持不变；调用后须重新加载页面，使渲染器读取恢复的资源。
+    控制。恢复页面定义和已核实来源的直接 Form 私有定义。源对象编号在
+    当前工作流中保持不变；调用后须重新加载页面读取恢复的资源。
     """
-    changed = False
-    for name in ('DefaultGray', 'DefaultRGB', 'DefaultCMYK'):
-        key = 'Resources/ColorSpace/' + name
-        expected = source_page.parent.xref_get_key(source_page.xref, key)
-        if expected[0] != 'null' and page.parent.xref_get_key(page.xref, key) != expected:
-            page.parent.xref_set_key(page.xref, key, expected[1])
-            changed = True
+    source, target = source_page.parent, page.parent
+    names = ('DefaultGray', 'DefaultRGB', 'DefaultCMYK')
+    prefix = 'Resources/ColorSpace/'
+
+    def restore(ref, source_ref):
+        changed = False
+        for name in names:
+            key = prefix + name
+            expected = source.xref_get_key(source_ref, key)
+            if expected[0] != 'null' and target.xref_get_key(ref, key) != expected:
+                # xref_set_key 不能穿过间接字典；沿现有引用定位后再写定义。
+                owner, path = ref, ''
+                for part in ('Resources', 'ColorSpace'):
+                    kind, value = target.xref_get_key(owner, path + part)
+                    if kind == 'xref':
+                        owner, path = int(value.split()[0]), ''
+                    else:
+                        path += part + '/'
+                target.xref_set_key(owner, path + name, expected[1])
+                changed = True
+        return changed
+
+    changed = restore(page.xref, source_page.xref)
+    source_forms = {f'/{name}': ref for ref, name, owner, _ in source_page.get_xobjects() if not owner}
+    if not any(source.xref_get_key(ref, prefix + name)[0] != 'null'
+               for ref in source_forms.values() for name in names):
+        return changed
+    target_forms = {f'/{name}': ref for ref, name, owner, _ in page.get_xobjects() if not owner}
+    if not target_forms:
+        return changed
+
+    from .vector_precision import _operations
+
+    def placements(form_page, forms):
+        geometry = {ref: tuple(form_page.parent.xref_get_key(ref, field) for field in ('BBox', 'Matrix'))
+                    for ref in forms.values()}
+        for args, op, _, _, ctm in _operations(form_page.read_contents()):
+            if op == b'Do' and args[0] in forms:
+                ref = forms[args[0]]
+                yield ref, (ctm, geometry[ref])
+
+    # 删除能重命名或复制 Form，名称与编号不能作为身份。候选的每一处
+    # 调用都须以实际 CTM、BBox 及 Matrix 指向同一个唯一的原 Form。
+    originals = {}
+    for ref, key in placements(source_page, source_forms):
+        originals.setdefault(key, set()).add(ref)
+    matches = {}
+    for ref, key in placements(page, target_forms):
+        old = originals.get(key, set())
+        matches.setdefault(ref, set()).add(next(iter(old)) if len(old) == 1 else None)
+    for ref, candidates in matches.items():
+        if len(candidates) == 1 and None not in candidates:
+            changed |= restore(ref, next(iter(candidates)))
     return changed
 
 
@@ -440,8 +486,21 @@ def restore_changed_isolated_regions(page, source_page, editable, protected):
                                 aligned.x1 + .5, aligned.y1 + .5) & page.rect
             if not any(aligned.intersects(r) for r in writing):
                 rect = aligned
-            if not any(r.contains(rect) for r in regions):
-                regions = [r for r in regions if not rect.contains(r)] + [rect]
+            # 版面区和文字框可能指向同一个页脚。合并能安全覆盖的重叠范围，
+            # 避免同一字形被重放两次。合并后的空角也须避开正文可写区。
+            while True:
+                for existing in regions:
+                    if not rect.intersects(existing):
+                        continue
+                    combined = rect | existing
+                    if any(combined.intersects(r) for r in writing):
+                        continue
+                    rect = combined
+                    regions.remove(existing)
+                    break
+                else:
+                    break
+            regions.append(rect)
     if not regions:
         return False
     for rect in regions:
@@ -449,7 +508,11 @@ def restore_changed_isolated_regions(page, source_page, editable, protected):
     from .text_filter import apply_text_redactions
     apply_text_redactions(page)
     for rect in regions:
-        page.draw_rect(rect, color=None, fill=(1, 1, 1), width=0)
+        # 删除后若裁剪区没有页面墨迹，直接重放原片段。白色填充会把透明
+        # 底变成不透明像素，实测会改变普通黑字抗锯齿边缘的灰度。
+        remaining = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=rect, alpha=True, annots=False)
+        if any(remaining.samples[3::4]):
+            page.draw_rect(rect, color=None, fill=(1, 1, 1), width=0)
         form = page.show_pdf_page(rect, source_page.parent, source_page.number, clip=rect, keep_proportion=False)
         group_type, group = source_page.parent.xref_get_key(source_page.xref, 'Group')
         if group_type != 'null':

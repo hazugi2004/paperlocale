@@ -431,40 +431,19 @@ def bind_inline_glyphs(source, units):
                 # 可选断词符也可能出现在引文人名中。仅当原点、原字宽与
                 # 空轮廓的空格绘制记录均核对一致时，才略过该无墨迹字符。
                 glyphs = _source_anchor_glyphs(page, anchor['chars'], cache,
+                                               allow_base14=True,
                                                allow_blank_soft_hyphen=any(
                                                    c['text'] == '\u00ad' for c in anchor['chars']))
                 if not glyphs:
-                    # 标准 PDF 字体用于普通出版社与自有回归样例；其 Unicode
-                    # 映射必须可打印且每个位置唯一，不能处理未知嵌入字体。
-                    glyphs = []
-                    for char in anchor['chars']:
-                        if not char['text'].strip():
-                            continue
-                        matches = [(s,c) for s in page.get_texttrace() for c in s['chars']
-                                   if c[0] == ord(char['text']) and
-                                   abs(c[2][0]-char['origin'][0]) < .001 and abs(c[2][1]-char['origin'][1]) < .001]
-                        if len(matches) != 1 or matches[0][0]['font'].lower() not in fitz.Base14_fontdict:
-                            from .diagnostics import LocatedError, unit_location
-                            location = unit_location(unit)
-                            location['anchor_text'] = anchor['text']
-                            location['anchor_region'] = {'page': anchor['page'], 'rect': anchor['rect']}
-                            raise LocatedError(
-                                f"第{anchor['page']}页行内字形尚不支持原字体重排：{anchor['text']!r}",
-                                [location], 'source-glyph')
-                        span, charinfo = matches[0]
-                        glyphs.append({'base14': span['font'], 'text': char['text'],
-                                       'origin': char['origin'], 'size': span['size'],
-                                       'color': span['color'], 'rect': list(charinfo[3])})
-                if not glyphs:
-                    # 矢量分式拆分可能留下纯空白片段，说明公式边界尚
-                    # 未得到验证。定位到当前锚点并停止，避免删掉原公式。
+                    # 区分缺少字体证据与矢量分式拆分后留下的纯空白片段。
                     from .diagnostics import LocatedError, unit_location
                     location = unit_location(unit)
                     location['anchor_text'] = anchor['text']
                     location['anchor_region'] = {'page': anchor['page'], 'rect': anchor['rect']}
-                    raise LocatedError(
-                        f"第{anchor['page']}页行内固定片段缺少可核验字形，请核对相邻公式或引文边界",
-                        [location], 'source-glyph')
+                    message = (f"第{anchor['page']}页行内字形尚不支持原字体重排：{anchor['text']!r}"
+                               if any(c['text'].strip() for c in anchor['chars']) else
+                               f"第{anchor['page']}页行内固定片段缺少可核验字形，请核对相邻公式或引文边界")
+                    raise LocatedError(message, [location], 'source-glyph')
                 if any('accent_overlay' in char for char in anchor['chars']):
                     _bind_accent_words(anchor['chars'], glyphs)
                 for g in glyphs:
@@ -805,7 +784,7 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
 
 
 def write_inline(page, item, font_refs):
-    """以原 CFF 程序重放字形，坐标只作平移；ToUnicode 保留可检索字符。"""
+    """以原字体重放字形，坐标只作平移；ToUnicode 保留可检索字符。"""
     document = page.parent
     commands = []
     dx, dy = item['shift']
@@ -813,9 +792,6 @@ def write_inline(page, item, font_refs):
     for g in anchor['glyphs']:
         x, y = g['origin'][0]+dx, g['origin'][1]+dy
         color = tuple(g['color'])
-        if 'base14' in g:
-            page.insert_text((x,y), g['text'], fontsize=g['size'], fontname=g['base14'].lower(), color=color)
-            continue
         text = '\u0301' if g.get('accent_overlay') else g['text']
         width = g.get('reading_width', 0)
         key = (g['xref'], g['name'], text, width)

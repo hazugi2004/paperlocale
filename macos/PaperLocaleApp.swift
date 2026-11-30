@@ -43,7 +43,6 @@ private typealias RepairViewState<Value> = SwiftUI.State<Value>
     @ObservedObject var job: TranslationJob
     let initialReport: RepairReport
     let openSettings: () -> Void
-    let openAcceptance: () -> Void
     @RepairViewState private var index = 0
     @RepairViewState private var focus = 0
     @RepairViewState private var showOptions = false
@@ -204,10 +203,7 @@ private typealias RepairViewState<Value> = SwiftUI.State<Value>
         if !job.isConfigured {
             Button("配置命令行组件", action: openSettings).buttonStyle(.borderedProminent)
         } else if canChangeOutput {
-            Button("另选位置保存候选…", action: job.exportCandidateAs).buttonStyle(.borderedProminent)
-            if job.review?.qaState == .passed {
-                Button("记录人工验收…", action: openAcceptance)
-            }
+            Button("另选位置保存译文…", action: job.exportCandidateAs).buttonStyle(.borderedProminent)
         } else if code == "cache.incompatible" && job.candidateDocument == nil {
             Button("跳过旧缓存并继续", action: job.continueWithoutImport).buttonStyle(.borderedProminent)
         } else if code == "candidate.changed" {

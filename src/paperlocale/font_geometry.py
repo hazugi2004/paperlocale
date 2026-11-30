@@ -101,12 +101,13 @@ def _native_font_evidence(document, xref, cache):
 
 
 def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
-                          allow_blank_soft_hyphen=False):
+                          allow_blank_soft_hyphen=False, allow_base14=False):
     """按嵌入 Type 1/CFF/TrueType 字形轮廓核验锚点，排除相邻正文墨迹。
 
     返回每个非空字形的完整墨迹矩形，不合并上下标/标点的空白角落。
     支持水平等比 FontMatrix 的 Type 1/CFF 和有资源级证据的嵌入 TrueType；未知字体、编码或
     缺失字符返回 None，由调用方继续使用原完整字框检查，不静默跳过。
+    行内重排可显式允许标准 PDF 字体，其他调用方继续使用既有几何规则。
     """
     # 图表保护区域通常没有固定文字；空输入原本最终也返回None。
     # 提前返回避免为每个小图片框重新解析整页字体和绘制流；调用方仍
@@ -119,6 +120,8 @@ def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
     font_candidates = {}
     resources = page.get_fonts(full=True)
     truetype_refs = {f[0] for f in resources if f[1] == 'ttf' or f[2] == 'Type0' and f[1] in {'cff', 'cid'}}
+    base14_refs = {f[0] for f in resources if f[1] == 'n/a' and f[2] == 'Type1'
+                   and f[3].lower() in fitz.Base14_fontdict} if allow_base14 else set()
     for font in resources:
         # MuPDF 的绘制字体名可先截到31字符，再去除六字母子集前缀；
         # get_fonts 返回完整 BaseFont。下方按完整描述符核对别名，若截短
@@ -294,10 +297,11 @@ def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
         subtype = page.parent.xref_get_key(xref, 'Subtype')[1]
         if subtype not in {'/Type1', '/TrueType', '/Type0'}:
             return None
-        if subtype in {'/TrueType', '/Type0'} and page.parent.extract_font(xref)[1] != 'ttf':
-            # 未嵌入 TrueType 以及 CID-CFF 直接沿用源字体资源和原编码。
-            # 不替换系统字体，不转换科学字形；只有原 GID 唯一对应一个
-            # 源编码时才重放，且落盘后仍逐字核验 GID、坐标、颜色。
+        if xref in base14_refs or (subtype in {'/TrueType', '/Type0'}
+                                  and page.parent.extract_font(xref)[1] != 'ttf'):
+            # 标准 PDF 字体的括号、上下标可与嵌入字体的变量混排。
+            # 与未嵌入 TrueType 和 CID-CFF 一样，逐字核对原 GID 和编码，
+            # 复用源字体资源及原点，并在落盘后逐字核验。
             native = _native_font_evidence(page.parent, xref, cache)
             if native is None or item[1] not in native['codes']:
                 return None
@@ -550,24 +554,63 @@ def _remove_placeholder_actualtext(document):
                 owner.set_contents(ref)
 
 
+def remove_review_annotations(document):
+    """从内存文档移除非链接的页面批注，返回改动的 1-based 页码。
+
+    在加载页面或批注缓存前修改 /Annots，保留 Link 原有引用、属性和顺序。
+    页面内容流中的图文（包括已经压平的标记）不属于可分离批注。
+    """
+    import pymupdf as fitz
+
+    mupdf = fitz.mupdf
+    pdf = mupdf.pdf_document_from_fz_document(document.this)
+    key, subtype, link = map(fitz.PDF_NAME, ('Annots', 'Subtype', 'Link'))
+    changed = []
+    for number in range(len(document)):
+        obj = mupdf.pdf_load_object(pdf, document.page_xref(number))
+        annotations = mupdf.pdf_dict_get(obj, key)
+        count = mupdf.pdf_array_len(annotations)
+        entries = [mupdf.pdf_array_get(annotations, i) for i in range(count)]
+        links = [entry for entry in entries if mupdf.pdf_name_eq(mupdf.pdf_dict_get(entry, subtype), link)]
+        if len(links) == count:
+            continue
+        if links:
+            retained = mupdf.pdf_new_array(pdf, len(links))
+            for entry in links:
+                mupdf.pdf_array_push(retained, entry)
+            mupdf.pdf_dict_put(obj, key, retained)
+        else:
+            mupdf.pdf_dict_del(obj, key)
+        changed.append(number + 1)
+    return changed
+
+
+def open_pdf_without_review_annotations(source):
+    """打开原坐标下的无批注工作视图，源 PDF 不写回。"""
+    import pymupdf as fitz
+
+    document = fitz.open(source)
+    try:
+        remove_review_annotations(document)
+    except Exception:
+        document.close()
+        raise
+    return document
+
+
 def open_source_pdf(source):
-    """内存中消除页面 /Rotate，保持可见画面、链接和注释位置。
+    """内存中消除页面 /Rotate，保持论文图文与链接位置。
 
     检测器坐标来自最终可见页；rawdict 默认却使用未旋转坐标。统一到
     可见坐标后，横置表格及其图注走同一条水平排版路径。源文件不写回。
     """
-    import pymupdf as fitz
-    document = fitz.open(source)
+    document = open_pdf_without_review_annotations(source)
     _remove_placeholder_actualtext(document)
     for page in document:
         if page.rotation:
             # 1.25.2 的 remove_rotation 会再次旋转 get_links 已返回的
             # 可见坐标，导致链接漂移。暂时分离原注释，完成页面变换后
             # 原位更新 Rect，保留 xref、目标及其他属性，避免重建链接。
-            annotations = list(page.annots() or [])
-            if annotations or list(page.widgets() or []):
-                document.close()
-                raise ValueError('旋转页包含非链接注释，尚不能证明其坐标可安全转换')
             links = page.get_links()
             annots = document.xref_get_key(page.xref, 'Annots')[1]
             document.xref_set_key(page.xref, 'Annots', 'null')
@@ -587,7 +630,7 @@ def verify_canonical_source_pixels(source):
     这是源页处理门禁，不代表译文最终像素已经验收。
     """
     import pymupdf as fitz
-    with fitz.open(source) as before, open_source_pdf(source) as after:
+    with open_pdf_without_review_annotations(source) as before, open_source_pdf(source) as after:
         for index in range(len(before)):
             a = before[index].get_pixmap(matrix=fitz.Matrix(2, 2))
             b = after[index].get_pixmap(matrix=fitz.Matrix(2, 2))
@@ -608,7 +651,7 @@ def open_source_for_editing(source, *, normalize_descriptors=True, normalize_rot
     from fontTools.cffLib import CFFFontSet
     from types import SimpleNamespace
 
-    document = open_source_pdf(source) if normalize_rotation else fitz.open(source)
+    document = open_source_pdf(source) if normalize_rotation else open_pdf_without_review_annotations(source)
     originals = {}
     try:
         fonts = {font[0]: font for page in document for font in page.get_fonts(full=True)}

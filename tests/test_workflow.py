@@ -544,7 +544,13 @@ class WorkflowTest(unittest.TestCase):
                 manifest = load_manifest(run_dir)
                 output = Path(str(manifest["render_output_dir"]))
                 output.mkdir(parents=True, exist_ok=True)
-                (output / "translated.pdf").write_bytes(b"translated-pdf-placeholder")
+                with fitz.open() as document:
+                    page = document.new_page()
+                    page.insert_text((40, 50), "Translated text")
+                    page.add_highlight_annot((39, 39, 110, 52))
+                    page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(40, 40, 100, 52),
+                                      "uri": "https://example.org/article"})
+                    document.save(output / "translated.pdf")
 
             with (
                 patch("paperlocale.workflow._invoke", side_effect=fake_render),
@@ -555,6 +561,10 @@ class WorkflowTest(unittest.TestCase):
             ):
                 result = render_run(run_dir, "/fake/pdf2zh_next")
             self.assertEqual(result.name, "translated.pdf")
+            with fitz.open(result) as rendered:
+                self.assertEqual(rendered[0].get_text().strip(), "Translated text")
+                self.assertEqual([type_ for _, type_, _ in rendered[0].annot_xrefs()], [fitz.PDF_ANNOT_LINK])
+                self.assertEqual(rendered[0].get_links()[0]["uri"], "https://example.org/article")
             rendered_manifest = load_manifest(run_dir)
             self.assertEqual(rendered_manifest["status"], "rendered")
             self.assertEqual(

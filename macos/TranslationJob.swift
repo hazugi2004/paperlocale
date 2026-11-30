@@ -43,8 +43,16 @@ enum OpenAIModelState {
     @Published var selectedModel = "gpt-6-sol"
     @Published var baseURL = ""
     @Published var apiKey = "" {
-        didSet { if provider == "openai-api", oldValue != apiKey { clearOpenAIModels() } }
+        didSet {
+            if provider == "openai-api", oldValue != apiKey {
+                openAIKeyChanged = true
+                openAIKeychainIssue = nil
+                clearOpenAIModels()
+            }
+        }
     }
+    @Published private(set) var hasRememberedOpenAIKey = false
+    @Published private(set) var openAIKeychainIssue: String?
     @Published private(set) var openAIModelState = OpenAIModelState.idle
     @Published var outputPDF = ""
     @Published var model = "gpt-6-sol"
@@ -66,12 +74,14 @@ enum OpenAIModelState {
     private var inspection = UUID()
     private var receivedReport: RepairReport?
     private var importCacheFrom = ""
+    private let openAIKeyStore: any OpenAIKeyStoring
+    private var openAIKeyChanged = false
     private var openAIModelTask: Task<Void, Never>?
     private var selectedOpenAIModel = ""
     private var pendingConfiguration: (layout: String, domain: String, referencePolicy: String)?
     // 保留被管道切开的 UTF-8 字符和 JSON 行，后台按读取顺序提交，结束后再加载最终清单。
     private var pending = Data()
-    private var progressPending = ""
+    private var lastProcessPhase: String?
 
     var runDirectory: URL {
         existingRun.isEmpty ? WorkspacePaths.runDirectory(pdf: pdf, root: workspaceRoot) : URL(fileURLWithPath: existingRun)
@@ -85,13 +95,14 @@ enum OpenAIModelState {
         FileManager.default.isReadableFile(atPath: runDirectory.appendingPathComponent("translations.jsonl").path)
     }
     var canExportCandidate: Bool {
-        candidateHash != nil && (review?.qaState == .passed || review?.qaState == .accepted)
+        candidateHash != nil && review?.qaState.isComplete == true
     }
     var hasManualRevision: Bool {
         ["paragraph", "preserved"].contains(review?.manifest.recordedLayout ?? "")
     }
 
-    init() {
+    init(openAIKeyStore: any OpenAIKeyStoring = OpenAIKeychain()) {
+        self.openAIKeyStore = openAIKeyStore
         if !modelChoices.contains(selectedModel) { selectedModel = "自定义" }
     }
 
@@ -282,10 +293,10 @@ enum OpenAIModelState {
         effort = recorded.reasoning_effort ?? effort
         baseURL = recorded.base_url ?? ""
         if provider == "openai-api" { selectedOpenAIModel = model }
-        // 仅在服务或地址变化时清空内存密钥，避免把一个服务的密钥发给另一个地址。
+        // 服务或地址变化时切换密钥。只有官方端点能读取钥匙串中这条凭据。
         if previousService != (provider, baseURL) {
             clearOpenAIModels()
-            apiKey = ""
+            restoreServiceKey()
         }
     }
 
@@ -371,7 +382,7 @@ enum OpenAIModelState {
         selectedModel = provider == "codex-local" && modelChoices.contains("gpt-6-sol") ? "gpt-6-sol" : modelChoices[0]
         changeModel()
         baseURL = provider == "qwen-mt" ? "https://dashscope.aliyuncs.com/compatible-mode/v1" : ""
-        apiKey = ""
+        restoreServiceKey()
         if provider == "openai-api" { model = selectedOpenAIModel }
         loadOpenAIModels(automatically: true)
     }
@@ -382,8 +393,58 @@ enum OpenAIModelState {
         openAIModelState = .idle
     }
 
+    private func restoreServiceKey() {
+        apiKey = ""
+        openAIKeychainIssue = nil
+        hasRememberedOpenAIKey = false
+        if provider == "openai-api" {
+            do {
+                if let savedKey = try openAIKeyStore.load() {
+                    apiKey = savedKey
+                    hasRememberedOpenAIKey = true
+                }
+            } catch {
+                openAIKeychainIssue = "无法读取钥匙串中的 OpenAI API 密钥。请检查 macOS 钥匙串访问权限。"
+            }
+        }
+        openAIKeyChanged = false
+    }
+
+    func rememberOpenAIKey() -> Bool {
+        // 只在确认设置时保存本次实际输入，环境变量中的密钥不会写入钥匙串。
+        guard provider == "openai-api", openAIKeyChanged, !apiKey.isEmpty else { return true }
+        guard OpenAIProjectModels.isValidAPIKey(apiKey) else {
+            openAIKeychainIssue = OpenAIProjectModels.RequestError.keyFormat.localizedDescription
+            return false
+        }
+        do {
+            try openAIKeyStore.save(apiKey)
+            hasRememberedOpenAIKey = true
+            openAIKeychainIssue = nil
+            openAIKeyChanged = false
+            return true
+        } catch {
+            openAIKeychainIssue = "无法将 OpenAI API 密钥保存到钥匙串。请检查 macOS 钥匙串访问权限后重试。"
+            return false
+        }
+    }
+
+    func forgetOpenAIKey() {
+        guard provider == "openai-api" else { return }
+        do {
+            try openAIKeyStore.remove()
+            apiKey = ""
+            hasRememberedOpenAIKey = false
+            openAIKeychainIssue = nil
+            openAIKeyChanged = false
+        } catch {
+            openAIKeychainIssue = "无法从钥匙串删除 OpenAI API 密钥。请检查 macOS 钥匙串访问权限后重试。"
+        }
+    }
+
     private var openAIAPIKey: String {
-        TranslationOptions.keyEnvironment(ProcessInfo.processInfo.environment,
+        guard provider == "openai-api" else { return "" }
+        return TranslationOptions.keyEnvironment(ProcessInfo.processInfo.environment,
             provider: "openai-api", key: apiKey, includeKey: true)["OPENAI_API_KEY"] ?? ""
     }
 
@@ -477,9 +538,9 @@ enum OpenAIModelState {
     func exportCandidateAs() {
         guard !isBusy, canExportCandidate, let hash = candidateHash,
               selectOutput(chooseUnoccupiedName: true) else { return }
-        // 仅导出这份已检查的候选。文件发生变化时由后端拒绝，保存 PDF 不写入人工验收。
+        // 绑定机器检查通过的译文版本，文件发生变化时由后端拒绝保存。
         runOperation(["export", "--run-dir", runDirectory.path, "--expected-rendered-sha256", hash,
-                      "--output-pdf", outputPDF], title: "正在另存候选译文")
+                      "--output-pdf", outputPDF], title: "正在保存译文")
     }
 
     func continueWithoutImport() {
@@ -494,7 +555,7 @@ enum OpenAIModelState {
         guard !isBusy else { return }
         repairReport = nil
         if candidateDocument == nil { start() }
-        else if review?.qaState != .accepted && review?.qaState != .passed { checkCandidate() }
+        else if review?.qaState.isComplete != true { checkCandidate() }
         else { refreshReview(loadDiagnostic: true) }
     }
 
@@ -514,31 +575,44 @@ enum OpenAIModelState {
 
     func append(_ data: Data, final: Bool = false) {
         pending.append(data)
-        // 按完整的行解析，支持中文被拆到相邻块。普通日志仍可在诊断栏查看。
+        var display = ""
+        // 按完整的行解析，支持管道在中文字符中间分块，也处理退出前未换行的末行。
         while let end = pending.firstIndex(of: 0x0A) {
             let line = String(decoding: pending[..<end], as: UTF8.self)
             pending.removeSubrange(...end)
-            progressPending += line + "\n"
-            if line.hasPrefix("PAPERLOCALE_ERROR ") {
-                let json = Data(line.dropFirst("PAPERLOCALE_ERROR ".count).utf8)
-                receivedReport = try? JSONDecoder().decode(RepairReport.self, from: json)
-            } else if line.hasPrefix("PAPERLOCALE_PROGRESS ") {
-                let json = Data(line.dropFirst("PAPERLOCALE_PROGRESS ".count).utf8)
-                if let progress = try? JSONDecoder().decode(JobProgress.self, from: json) {
-                    fraction = min(1, max(0, progress.fraction))
-                    stage = progress.stage + (progress.total > 0 ? " · \(progress.completed)/\(progress.total) 段" : "")
-                }
-            }
+            if let entry = processEntry(line) { display += entry + "\n" }
         }
         if final && !pending.isEmpty {
-            progressPending += String(decoding: pending, as: UTF8.self)
+            if let entry = processEntry(String(decoding: pending, as: UTF8.self)) { display += entry + "\n" }
             pending.removeAll()
         }
-        if !progressPending.isEmpty {
-            log += progressPending
-            progressPending = ""
+        if !display.isEmpty {
+            log += display
             if log.count > 150_000 { log = String(log.suffix(120_000)) }
         }
+    }
+
+    private func processEntry(_ line: String) -> String? {
+        let errorPrefix = "PAPERLOCALE_ERROR "
+        if line.hasPrefix(errorPrefix) {
+            let json = Data(line.dropFirst(errorPrefix.count).utf8)
+            guard let report = try? JSONDecoder().decode(RepairReport.self, from: json) else { return nil }
+            receivedReport = report
+            return "\(report.classification?.title ?? "运行出错")：\(report.message)"
+        }
+        let progressPrefix = "PAPERLOCALE_PROGRESS "
+        if line.hasPrefix(progressPrefix) {
+            let json = Data(line.dropFirst(progressPrefix.count).utf8)
+            guard let progress = try? JSONDecoder().decode(JobProgress.self, from: json) else { return nil }
+            fraction = min(1, max(0, progress.fraction))
+            stage = progress.displayStage + (progress.total > 0 ? " · \(progress.completed)/\(progress.total) 段" : "")
+            let phase = progress.phase
+            guard phase != lastProcessPhase else { return nil }
+            lastProcessPhase = phase
+            return phase
+        }
+        // 结构化错误仍用于修复窗口和原文定位。进程只保留可读文字。
+        return line.hasPrefix("原文坐标：") || line.isEmpty ? nil : line
     }
 
     func start(repair: RepairAction? = nil, report: RepairReport? = nil,
@@ -592,19 +666,6 @@ enum OpenAIModelState {
         runOperation(["qa", "--run-dir", runDirectory.path], title: "正在运行机器检查")
     }
 
-    func recordAcceptance(reviewer: String, expectedHash: String) {
-        let name = reviewer.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !isBusy, review?.qaState == .passed, candidateDocument != nil,
-              candidateHash == expectedHash else {
-            notice = "请重新核对当前候选及机器检查，并填写复核者。"
-            return
-        }
-        var arguments = ["accept", "--run-dir", runDirectory.path, "--reviewed-by", name,
-                         "--expected-rendered-sha256", expectedHash]
-        if !outputPDF.isEmpty { arguments += ["--output-pdf", outputPDF] }
-        runOperation(arguments, title: "正在记录人工验收")
-    }
-
     private func runOperation(_ arguments: [String], title: String, includeKey: Bool = false) {
         guard !isBusy else { return }
         let root = runDirectory
@@ -621,7 +682,7 @@ enum OpenAIModelState {
                     self.diagnostic = self.receivedReport
                 }
                 if self.diagnostic == nil {
-                    self.notice = "操作未完成（退出状态 \(status)）。请查看诊断。"
+                    self.notice = "操作未完成（退出状态 \(status)）。请查看「进程」。"
                 }
             }
             self.refreshReview()
@@ -809,7 +870,7 @@ enum OpenAIModelState {
         receivedReport = nil
         fraction = nil
         pending.removeAll()
-        progressPending = ""
+        lastProcessPhase = title
         do {
             try task.run()
             running = true

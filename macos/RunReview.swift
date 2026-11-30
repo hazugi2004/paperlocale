@@ -126,6 +126,9 @@ struct PDFSnapshot {
 struct RunReview {
     enum QAState: Equatable {
         case notRun, failed, passed, accepted, unavailable
+
+        // 旧版的人工验收记录仍可读。当前版本以同一候选通过机器检查为完成条件。
+        var isComplete: Bool { self == .passed || self == .accepted }
     }
 
     let manifest: RunManifest

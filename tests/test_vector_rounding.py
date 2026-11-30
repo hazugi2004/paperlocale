@@ -18,17 +18,40 @@ class VectorRoundingTests(unittest.TestCase):
         source = self.drawing(degenerate=True)
         rewritten = self.drawing()
         self.assertEqual(_missing_source_vector_drawings(
-            Mock(get_drawings=lambda: [source]), Mock(get_drawings=lambda: [rewritten])), [])
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [source]),
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [rewritten])), [])
 
     def test_stroked_curve_and_missing_duplicate_are_not_hidden(self):
         source = self.drawing(degenerate=True, kind='s')
         self.assertEqual(_missing_source_vector_drawings(
-            Mock(get_drawings=lambda: [source]),
-            Mock(get_drawings=lambda: [self.drawing(kind='s')])), [source])
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [source]),
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [self.drawing(kind='s')])), [source])
         source = self.drawing(degenerate=True)
         self.assertEqual(_missing_source_vector_drawings(
-            Mock(get_drawings=lambda: [source, source]),
-            Mock(get_drawings=lambda: [self.drawing()])), [source])
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [source, source]),
+            Mock(annot_xrefs=lambda: [], get_drawings=lambda: [self.drawing()])), [source])
+
+    def test_annotation_appearances_are_not_replayed_as_page_content(self):
+        rect = fitz.Rect(30, 50, 90, 70)
+        with fitz.open() as original, fitz.open() as rewritten:
+            source = original.new_page()
+            hidden = original.add_ocg('hidden', on=0)
+            source.draw_rect((30, 100, 90, 120), oc=hidden)
+            source.insert_text((30, 40), 'Body text')
+            source.draw_rect(rect, fill=(1, 0, 0))
+            source.draw_rect(rect, fill=(1, 0, 0))
+            source.add_highlight_annot((30, 20, 90, 40))
+            source = original.reload_page(source)
+
+            candidate = rewritten.new_page()
+            candidate.draw_rect(rect, fill=(1, 0, 0))
+            candidate.add_highlight_annot((30, 160, 90, 180))
+            self.assertEqual(len(source.get_drawings()), 3)
+            self.assertEqual(len(candidate.get_drawings()), 2)
+            missing = _missing_source_vector_drawings(source, candidate)
+            self.assertEqual(missing, [source.get_drawings()[1]])
+            self.assertEqual(len(source.annot_xrefs()), 1)
+            self.assertEqual(len(candidate.annot_xrefs()), 1)
 
     def test_rendered_resume_can_explicitly_omit_post_render_qa(self):
         # 用户选择不运行输出后QA时，状态保持rendered，不伪造通过报告。

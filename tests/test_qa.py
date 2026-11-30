@@ -261,7 +261,7 @@ class PdfQaTest(unittest.TestCase):
                 self.assertTrue(
                     (root / "qa" / "comparisons" / f"page-{page_number:03d}.png").is_file()
                 )
-            self.assertTrue(report["visual_inspection_required"])
+            self.assertFalse(report["visual_inspection_required"])
 
     def test_placeholder_on_second_page_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -371,6 +371,32 @@ class PdfQaTest(unittest.TestCase):
             self.assertEqual(page["translated_vector_drawings"], 0)
             self.assertTrue(page["missing_vector_drawings"])
             self.assertTrue(all("bbox" in item and "area" in item for item in page["missing_vector_drawings"]))
+
+    def test_standalone_qa_compares_source_without_review_annotations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / "annotated.pdf", root / "clean.pdf"
+            with fitz.open() as document:
+                page = document.new_page(width=300, height=300)
+                page.insert_text((20, 30), "Paper")
+                page.draw_rect((20, 34, 30, 40))
+                page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(20, 20, 45, 32),
+                                  "uri": "https://example.org/article"})
+                document.save(target)
+                page.add_highlight_annot((18, 18, 55, 34))
+                page.add_text_annot((80, 65), "Review comment")
+                document.save(source)
+            source_bytes = source.read_bytes()
+            report = inspect_pdf_pair(source_pdf=source, translated_pdf=target,
+                                      output_dir=root / "qa", dpi=72)
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(report["pages"][0]["source_vector_drawings"], 1)
+            self.assertTrue(report["pages"][0]["sparse_source_pixels_identical"])
+            self.assertEqual(source.read_bytes(), source_bytes)
+
+            leaked = inspect_pdf_pair(source_pdf=source, translated_pdf=source,
+                                      output_dir=root / "leaked", dpi=72)
+            self.assertIn("译文第1页仍含非链接批注", leaked["errors"])
 
     def test_missing_link_icons_report_bbox_area_and_red_boxes(self) -> None:
         """真实论文暴露的小型链接图标缺失必须可定位，而不只报告数量。"""

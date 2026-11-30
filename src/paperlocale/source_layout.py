@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from .font_geometry import open_source_pdf
+from .font_geometry import open_source_pdf, remove_review_annotations
 
 import hashlib
 import json
@@ -2720,6 +2720,8 @@ def verify_unchanged(source: Path, candidate: Path, editable: list[dict], *, sca
     pages = []
     body_masks = None
     with open_source_pdf(source) as before, fitz.open(candidate) as after:
+        if annotated := remove_review_annotations(after):
+            raise ValueError(f'译文第{annotated[0]}页仍含非链接批注')
         if len(before) != len(after):
             raise ValueError('源/译页数改变')
         for number, (a, b) in enumerate(zip(before, after), 1):

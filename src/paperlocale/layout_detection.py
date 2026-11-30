@@ -6,6 +6,7 @@
 from collections.abc import Callable
 from pathlib import Path
 
+from .font_geometry import open_pdf_without_review_annotations
 from .source_layout import digest, save_json
 
 
@@ -26,7 +27,7 @@ def detect_regions(source: Path, output: Path, *, page_progress: Callable[[int, 
         # 上游资源下载失败可能直接 exit(1)，必须转回工作流的等待式错误。
         raise RuntimeError('自动版面模型资源不可用，等待资源恢复') from error
     regions = []
-    with fitz.open(source) as document:
+    with open_pdf_without_review_annotations(source) as document:
         for number, page in enumerate(document, 1):
             if page_progress is not None:
                 page_progress(number, len(document))

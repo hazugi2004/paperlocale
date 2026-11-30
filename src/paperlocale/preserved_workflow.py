@@ -561,10 +561,9 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                 if missing:
                     vector_restorations.append({'page': number, 'count': len(missing)})
                     restored = True
-                # MuPDF 会因删除框碰到链接外框而从 Annots 列表移除链接，
-                # 即使引用字形本身完全保留。实测原注释对象仍未改变；本流程
-                # 恢复和搬移链接前使用 garbage=0，不清理源对象，因此恢复源 Annots
-                # 引用即可保留原坐标、目标与注释属性，不重新拼装链接字典。
+                # MuPDF 会因删除框碰到链接外框而移除链接。无批注源视图的
+                # Annots 只含原 Link 引用；恢复和搬移链接前使用 garbage=0，
+                # 所以可以恢复坐标、目标与其他属性，而不会带回审阅批注。
                 original_annots = original.xref_get_key(original[number - 1].xref, 'Annots')
                 if document.xref_get_key(page.xref, 'Annots') != original_annots:
                     document.xref_set_key(page.xref, 'Annots', original_annots[1])

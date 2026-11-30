@@ -1055,13 +1055,26 @@ def render_run(run_dir: Path, pdf2zh_bin: str | Path | None = None) -> Path:
     candidates = sorted(output_dir.rglob("*.pdf"))
     if len(candidates) != 1:
         raise RuntimeError(f"渲染后应有且仅有一个 PDF，实际 {len(candidates)} 个")
-    manifest["rendered_pdf"] = str(candidates[0].resolve())
-    manifest["rendered_sha256"] = _sha256(candidates[0])
+    from tempfile import TemporaryDirectory
+    from .font_geometry import remove_review_annotations
+
+    candidate = candidates[0]
+    # 只清理布局引擎生成的文件。保留其可点击链接和内容流，成功落盘
+    # 后再替换并绑定最终摘要，源 PDF 始终只读。
+    with TemporaryDirectory(dir=candidate.parent) as scratch:
+        cleaned = Path(scratch) / candidate.name
+        with fitz.open(candidate) as document:
+            if remove_review_annotations(document):
+                document.save(cleaned, garbage=1, deflate=True)
+        if cleaned.is_file():
+            cleaned.replace(candidate)
+    manifest["rendered_pdf"] = str(candidate.resolve())
+    manifest["rendered_sha256"] = _sha256(candidate)
     manifest["schema_version"] = SCHEMA_VERSION
     manifest["status"] = "rendered"
     manifest.pop("reference_layout_preserved", None)
     save_manifest(root, manifest)
-    return candidates[0].resolve()
+    return candidate.resolve()
 
 
 def restore_reference_layout(run_dir: Path, *, regions_file: Path | None = None) -> Path:
@@ -1136,7 +1149,7 @@ def qa_run(
     pdftoppm_bin: str | Path | None = None,
     restore_vectors: bool = False,
 ) -> dict[str, object]:
-    """生成机器 QA 与逐页对照图；零机器错误后仍要求人工视觉批准。"""
+    """生成机器 QA 与逐页对照图，并记录通过检查的导出状态。"""
 
     root = run_dir.expanduser().resolve()
     manifest = load_manifest(root)
@@ -1286,6 +1299,22 @@ def _vector_drawing_key(drawing: dict[str, object]) -> tuple[object, ...]:
     ))
 
 
+def _page_content_drawings(page: fitz.Page) -> list[dict[str, object]]:
+    """提取页面内容自身的路径，注释外观由原注释对象负责。"""
+    drawings = page.get_drawings()
+    if not drawings or not page.annot_xrefs():
+        return drawings
+
+    # get_drawings 的 seqno 对应绘制日志的下标。MuPDF 先绘制页面内容，再
+    # 绘制注释和表单组件；用同一页的纯内容日志取得分界，保留原路径和样式。
+    mupdf = fitz.mupdf
+    operations = []
+    device = fitz.JM_new_bbox_device(operations, False)
+    mupdf.fz_run_page_contents(page.this, device, mupdf.FzMatrix(), mupdf.FzCookie())
+    mupdf.fz_close_device(device)
+    return [drawing for drawing in drawings if drawing['seqno'] < len(operations)]
+
+
 def _missing_source_vector_drawings(
     source_page: fitz.Page,
     translated_page: fitz.Page,
@@ -1293,12 +1322,12 @@ def _missing_source_vector_drawings(
     """按路径、样式和重复次数返回译文页中缺失的源矢量绘图。"""
 
     translated_counts: dict[tuple[object, ...], int] = {}
-    for drawing in translated_page.get_drawings():
+    for drawing in _page_content_drawings(translated_page):
         key = _vector_drawing_key(drawing)
         translated_counts[key] = translated_counts.get(key, 0) + 1
 
     missing: list[dict[str, object]] = []
-    for drawing in source_page.get_drawings():
+    for drawing in _page_content_drawings(source_page):
         key = _vector_drawing_key(drawing)
         if translated_counts.get(key, 0):
             translated_counts[key] -= 1
@@ -2108,7 +2137,7 @@ def run_to_qa(
     contract_repair: bool = True,
     restore_vectors: bool = True,
 ) -> dict[str, object]:
-    """从当前断点沿唯一生产路径推进到机器 QA，保留人工验收边界。
+    """从当前断点沿生产路径推进，机器 QA 通过后即可导出。
 
     每个阶段仍由原有阶段函数完成并原子更新清单；这里仅按清单状态依次调用，
     不复制翻译、验证或渲染逻辑。已经完成翻译的运行不再要求 Provider，方便

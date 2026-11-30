@@ -11,7 +11,7 @@ from fontTools.misc.psCharStrings import T1CharString
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 
 from paperlocale.font_geometry import _source_anchor_glyphs
-from paperlocale.paragraph_layout import write_inline, verify_inline
+from paperlocale.paragraph_layout import bind_inline_glyphs, write_inline, verify_inline
 
 
 def program(kind, matrix):
@@ -49,7 +49,7 @@ def program(kind, matrix):
 
 
 class Type1GeometryTests(unittest.TestCase):
-    def replay(self, kind, matrix):
+    def replay(self, kind, matrix, *, mixed=False):
         data = program(kind, matrix)
         with tempfile.TemporaryDirectory() as folder, fitz.open() as doc:
             page = doc.new_page()
@@ -76,28 +76,52 @@ class Type1GeometryTests(unittest.TestCase):
             ref = obj(f'<< /Type /Font /Subtype /Type1 /BaseFont /{name} '
                       f'/FirstChar 80 /LastChar 80 /Widths [{500*matrix[0]*1000}] '
                       f'/Encoding /WinAnsiEncoding /FontDescriptor {descriptor} 0 R >>')
-            doc.xref_set_key(page.xref, 'Resources', f'<< /Font << /F {ref} 0 R >> >>')
-            content = obj('<<>>', f'BT /F 20 Tf 1 0 0 1 100 {page.rect.height-100} Tm <50> Tj ET'.encode())
-            doc.xref_set_key(page.xref, 'Contents', f'{content} 0 R')
+            fonts = f'/F {ref} 0 R'
+            baseline = page.rect.height - 100
+            content = f'BT /F 20 Tf 1 0 0 1 100 {baseline} Tm <50> Tj ET'
+            if mixed:
+                # 模拟论文用嵌入字体排变量、用标准 PDF 字体排括号和下标。
+                standard = obj('<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman '
+                               '/Encoding /WinAnsiEncoding >>')
+                fonts += f' /Standard {standard} 0 R'
+                content = (f'BT /Standard 20 Tf 1 0 0 1 93 {baseline} Tm <28> Tj ET\n'
+                           f'{content}\n'
+                           f'BT /Standard 14 Tf 1 0 0 1 110 {baseline-3} Tm <6e6574> Tj ET\n'
+                           f'BT /Standard 20 Tf 1 0 0 1 128 {baseline} Tm <29> Tj ET')
+            doc.xref_set_key(page.xref, 'Resources', f'<< /Font << {fonts} >> >>')
+            stream = obj('<<>>', content.encode())
+            doc.xref_set_key(page.xref, 'Contents', f'{stream} 0 R')
             # 重开后再提取，避免对象缓存掩盖字体落盘后的资源差异。
             with fitz.open(stream=doc.tobytes(), filetype='pdf') as source:
                 page = source[0]
                 chars = [{'text': c['c'], 'rect': c['bbox'], 'origin': c['origin']}
                          for b in page.get_text('rawdict')['blocks'] for l in b['lines']
                          for s in l['spans'] for c in s['chars']]
-                glyphs = _source_anchor_glyphs(page, chars, {})
-                self.assertEqual(len(glyphs), 1)
-                self.assertEqual(glyphs[0]['name'], 'P')
+                text = '(Pnet)' if mixed else 'P'
+                if mixed:
+                    original = Path(folder) / 'original.pdf'
+                    original.write_bytes(doc.tobytes())
+                    anchor = {'page': 1, 'text': text, 'chars': chars, 'baseline': 100,
+                              'rect': (93, 75, 135, 110)}
+                    bind_inline_glyphs(original, [{'anchors': [anchor], 'slots': [], 'frames': []}])
+                    glyphs = anchor['glyphs']
+                    self.assertEqual([g['xref'] for g in glyphs], [standard, ref] + [standard]*4)
+                    self.assertEqual([g['origin'][1] for g in glyphs], [100, 100, 103, 103, 103, 100])
+                else:
+                    glyphs = _source_anchor_glyphs(page, chars, {})
+                self.assertEqual(''.join(g['text'] for g in glyphs), text)
+                variable = next(g for g in glyphs if g['text'] == 'P')
+                self.assertEqual(variable['name'], 'P')
                 expected = [100+50*20*matrix[0], 100-700*20*matrix[0],
                             100+450*20*matrix[0], 100]
-                for actual, target in zip(glyphs[0]['rect'], expected):
+                for actual, target in zip(variable['rect'], expected):
                     self.assertAlmostEqual(actual, target, places=4)
                 before = page.get_pixmap(matrix=fitz.Matrix(3, 3)).samples
                 original_program = source.extract_font(ref)[3]
                 for content in page.get_contents():
                     source.update_stream(content, b'')
                 item = {'page': 1, 'shift': [0, 0], 'inline_anchor':
-                        {'page': 1, 'text': 'P', 'glyphs': glyphs}}
+                        {'page': 1, 'text': text, 'glyphs': glyphs}}
                 write_inline(page, item, {})
                 target = Path(folder) / 'replay.pdf'
                 source.save(target)
@@ -105,10 +129,14 @@ class Type1GeometryTests(unittest.TestCase):
                 with fitz.open(target) as result:
                     self.assertEqual(result[0].get_pixmap(matrix=fitz.Matrix(3, 3)).samples, before)
                     self.assertEqual(result.extract_font(ref)[3], original_program)
-                    self.assertEqual(result[0].get_text().strip(), 'P')
+                    trace = result[0].get_texttrace()
+                    self.assertEqual(''.join(chr(c[0]) for s in trace for c in s['chars']), text)
 
     def test_pfa_reuses_actual_gid_and_original_font_program(self):
         self.replay('pfa', [.001, 0, 0, .001, 0, 0])
 
     def test_cff_uses_original_nonstandard_units(self):
         self.replay('cff', [1/2048, 0, 0, 1/2048, 0, 0])
+
+    def test_base14_subscript_replays_with_embedded_type1_variable(self):
+        self.replay('pfa', [.001, 0, 0, .001, 0, 0], mixed=True)

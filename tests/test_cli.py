@@ -42,8 +42,25 @@ class CliTest(unittest.TestCase):
         self.assertEqual(manifest["output_pdf"], str(args.output_pdf.absolute()))
         self.assertEqual(manifest["status"], "rendered")
 
+    def test_run_completes_and_exports_after_machine_checks(self) -> None:
+        args = build_parser().parse_args(["run", "source.pdf", "--run-dir", "run"])
+        result = {"status": "qa_generated", "layout_mode": "paragraph"}
+        output = Path("paper_translated_by_paperlocale.pdf")
+        with (
+            patch("paperlocale.cli._initialize_or_load_run", return_value=result),
+            patch("paperlocale.workflow.save_manifest"),
+            patch("paperlocale.preserved_workflow.run_preserved", return_value=result),
+            patch("paperlocale.cli.export_run_pdf", return_value=output) as export,
+            patch("paperlocale.progress.emit_progress") as progress,
+            patch("builtins.print") as printed,
+        ):
+            self.assertEqual(cli._execute(args), 0)
+        export.assert_called_once_with(args.run_dir.resolve())
+        progress.assert_called_once_with("完成", 1)
+        printed.assert_called_once_with(f"翻译完成，机器检查通过。译文 PDF：{output}")
+
     def test_package_version_matches_current_release(self) -> None:
-        self.assertEqual(__version__, "0.8.9")
+        self.assertEqual(__version__, "0.8.10")
 
     def test_inspect_old_cache_diagnostic_without_rewriting_checkpoint(self) -> None:
         """旧报告无需重新调用模型即可获得当前处置方法。查看不会改变诊断身份。"""

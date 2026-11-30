@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 from PIL import Image, ImageChops, ImageDraw
+from .font_geometry import open_pdf_without_review_annotations
 
 
 # 图注标题可以由每字之间带空格的字母组成。要求有完整的 Figure/Fig.
@@ -180,7 +181,7 @@ def prepare_caption_space(source, detections, scratch):
     if not localization:
         return None
     pages = {}
-    with fitz.open(source) as document:
+    with open_pdf_without_review_annotations(source) as document:
         for number, regions in localization.items():
             page = document[number - 1]
             if page.rotation or page.cropbox != page.mediabox or page.cropbox_position != fitz.Point(0, 0):
@@ -207,7 +208,7 @@ def prepare_caption_space(source, detections, scratch):
         document.save(path, garbage=0, deflate=True)
 
     # 向模型送出正文前，证明正反变换与序列化没有改变原图、图注或其他墨迹。
-    with fitz.open(source) as original, fitz.open(path) as working:
+    with open_pdf_without_review_annotations(source) as original, fitz.open(path) as working:
         for number, candidate in pages.items():
             _turn(working[number - 1], -candidate.angle % 360)
         serialized = working.tobytes(garbage=0, deflate=True)
@@ -273,7 +274,7 @@ def restore_caption_pages(candidate, space):
 
 def verify_caption_pages(source, candidate, space, expected, edited_pages):
     evidence = []
-    with fitz.open(source) as original, fitz.open(candidate) as written:
+    with open_pdf_without_review_annotations(source) as original, fitz.open(candidate) as written:
         for number, page in space.pages.items():
             allowed = page.original_rect if number in edited_pages else None
             a, b = original[number - 1], written[number - 1]

@@ -317,6 +317,70 @@ class SourceLayoutTests(unittest.TestCase):
                                  reopened[0].get_pixmap(clip=clip).samples)
                 self.assertNotIn('Remove', reopened[0].get_text())
 
+    def test_default_colour_spaces_stay_with_renamed_forms(self):
+        from paperlocale.safe_text import restore_default_color_spaces
+
+        with fitz.open() as source:
+            page = source.new_page(width=200, height=200)
+            page.insert_text((20, 110), 'Remove this text')
+            resources = int(source.xref_get_key(page.xref, 'Resources')[1].split()[0])
+            stream = source.get_new_xref()
+            source.update_object(stream, '<<>>')
+            # 两个同外框 Form 的校准不同。删除远处正文后只能通过实际 Do
+            # 变换找回各自定义，并验证图片范围内的整块像素。
+            calls = []
+            for index, x in enumerate((20, 75), 1):
+                form = source.get_new_xref()
+                source.update_object(form, f'<</Type /XObject /Subtype /Form /FormType 1 '
+                    f'/BBox [0 0 30 30] /Resources <</ColorSpace <</DefaultRGB '
+                    f'[/CalRGB <</WhitePoint [0.9505 1 1.089] /Gamma [{index + 1} 2 2]>>]>>>>>>')
+                source.update_stream(form, b'.2 .5 .7 rg 0 0 30 30 re f')
+                name = f'OriginalMark{index}'
+                source.xref_set_key(resources, f'XObject/{name}', f'{form} 0 R')
+                calls.append(f'q 1 0 0 1 {x} 140 cm /{name} Do Q')
+            source.update_stream(stream, '\n'.join(calls).encode())
+            source.xref_set_key(page.xref, 'Contents',
+                                '[' + ' '.join(f'{xref} 0 R' for xref in page.get_contents() + [stream]) + ']')
+            data = source.tobytes()
+        with fitz.open(stream=data, filetype='pdf') as source, fitz.open(stream=data, filetype='pdf') as target:
+            target[0].add_redact_annot((15, 90, 150, 120), fill=False)
+            target[0].apply_redactions(images=0, graphics=0, text=0)
+            forms = target[0].get_xobjects()
+            self.assertNotEqual({name for _, name, *_ in source[0].get_xobjects()},
+                                {name for _, name, *_ in forms})
+            self.assertTrue(all(target.xref_get_key(ref, 'Resources/ColorSpace/DefaultRGB')[0] == 'null'
+                                for ref, *_ in forms))
+            self.assertTrue(restore_default_color_spaces(target[0], source[0]))
+            repaired = target.tobytes()
+        # 与实际工作流一致，先结束编辑，再从落盘内容比较色彩空间和像素。
+        with fitz.open(stream=data, filetype='pdf') as source, fitz.open(stream=repaired, filetype='pdf') as reopened:
+            clip = fitz.Rect(15, 25, 110, 65)
+            self.assertEqual(reopened[0].get_pixmap(clip=clip).samples, source[0].get_pixmap(clip=clip).samples)
+            self.assertEqual(reopened.xref_get_key(reopened[0].xref, 'Resources/ColorSpace/DefaultRGB')[0], 'null')
+            self.assertNotIn('Remove', reopened[0].get_text())
+
+    def test_overlapping_footer_boxes_restore_native_text_on_transparent_page(self):
+        from paperlocale.safe_text import restore_changed_isolated_regions
+
+        with fitz.open() as source, fitz.open() as target:
+            source_page = source.new_page(width=200, height=200)
+            target_page = target.new_page(width=200, height=200)
+            source_page.insert_text((30, 180), 'Original footer', fontname='tiro')
+            target_page.insert_text((30.5, 180), 'Original footer', fontname='tiro')
+            target_page.insert_text((30, 140), 'Translated body', fontname='tiro')
+            clip = fitz.Rect(20, 163, 115, 191)
+            matrix = fitz.Matrix(2, 2)
+            # 同一个页脚的版面框和字符框交叠。重放应保留原生墨迹和透明底，
+            # 字形只能出现一次，邻近可写正文仍留在候选。
+            self.assertTrue(restore_changed_isolated_regions(target_page, source_page,
+                [{'rect': [25, 125, 110, 148]}],
+                [{'rect': [28, 170, 112, 184]}, {'rect': [27, 167, 109, 187]}]))
+            with fitz.open(stream=target.tobytes(), filetype='pdf') as output:
+                self.assertEqual(output[0].get_text().count('Original footer'), 1)
+                self.assertIn('Translated body', output[0].get_text())
+                self.assertEqual(source_page.get_pixmap(matrix=matrix, clip=clip, alpha=True).samples,
+                                 output[0].get_pixmap(matrix=matrix, clip=clip, alpha=True).samples)
+
     def test_neighbouring_block_empty_corner_does_not_cover_body(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

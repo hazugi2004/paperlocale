@@ -72,16 +72,16 @@ v0.4.0 网页桥接的操作与额度边界见
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.9"
+python -m pip install "paperlocale[layout]==0.8.10"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
 当前验证兼容 `pdf2zh-next 2.9.0`。版面依赖较多，所以被放在可选的 `layout` 依赖组中。
 
-0.8.9 优先根据首页出版信息识别期刊，新增 ACP 等期刊版面规则，并改进引文、科学符号和旋转图注的保版翻译。
+0.8.10 改进含行内公式的翻译及保护区渲染，译文舍去原 PDF 的荧光标注等阅读批注。macOS 已支持在钥匙串保存 OpenAI 官方 API 密钥，并在「进程」内展示可读的翻译进度。
 新翻译默认使用内置大气科学术语库 2.0.0，macOS 下载包附带同版本 CLI 和安装脚本。
-参见[发布说明](docs/releases/v0.8.9.md)和[macOS 安装步骤](macos/README.md)。
+参见[发布说明](docs/releases/v0.8.10.md)和[macOS 安装步骤](macos/README.md)。
 从当前源码安装时，使用 `python -m pip install ".[layout]"`。
 
 ## 开始翻译
@@ -107,11 +107,11 @@ paperlocale run /path/to/paper.pdf --run-dir runs/paper \
 
 无需核对或修改版面计划。全部正文通过内容、排版、保护区和回读检查后才生成完整候选；错误会保存断点并保持等待，不生成有缺口的 PDF。外部问题修正后，执行 `paperlocale resume-waiting --run-dir runs/paper` 继续。瞬时网络故障最多自动重试一次，已有翻译与精炼答复继续复用，不切换模型。
 
-新运行默认使用 `codex-local`、`gpt-6-sol` 和 `medium`；显式参数可覆盖，已有断点沿用记录的模型与档位。机器 QA 通过后，候选译文同时写到原 PDF 所在目录，文件名为 `原文件名_translated_by_paperlocale.pdf`。若同名文件不属于当前运行，程序拒绝覆盖。报错时当前命令行窗口立即显示原因、位置和处理办法，即使任务保持等待也无需先搜索 JSON。交付前仍须逐页检查并执行 `paperlocale accept`。
+新运行默认使用 `codex-local`、`gpt-6-sol` 和 `medium`；显式参数可覆盖，已有断点沿用记录的模型与档位。机器 QA 通过后，候选译文同时写到原 PDF 所在目录，文件名为 `原文件名_translated_by_paperlocale.pdf`。若同名文件不属于当前运行，程序拒绝覆盖。报错时当前命令行窗口立即显示原因、位置和处理办法，即使任务保持等待也无需先搜索 JSON。通过机器检查即完成翻译。如需记录人工复核，可另行执行 `paperlocale accept`。
 
 段落和保版模式在最终完整性检查前无损压缩页面内容流，并清理输出 PDF 中未使用的对象。
 
-状态 `qa_generated` 表示候选通过机器检查，仍需逐页视觉验收；它不等于对任意 PDF 的无损保证。扫描件、旋转正文和无法通过安全检查的版面会保持等待。详细范围、恢复方式与验收证据见[源版面翻译](docs/PRESERVED_LAYOUT.zh-CN.md)。
+状态 `qa_generated` 表示译文通过机器检查并可导出。扫描件、旋转正文和无法通过安全检查的版面会保持等待。详细范围、恢复方式与验收证据见[源版面翻译](docs/PRESERVED_LAYOUT.zh-CN.md)。
 
 ### OpenAI 官方 API
 
@@ -151,8 +151,7 @@ paperlocale run paper.pdf --layout-mode legacy \
 碎片也会原样保留并在清单中留痕。因此“完整候选 PDF”表示所有页面和
 片段都已闭合，不表示参考文献、公式或碎片会被强行改成中文。
 
-`--unattended` 不把机器 QA 伪装成人工逐页验收，运行状态仍是
-`qa_generated`。如果 Provider、内容合同或机器 QA 失败，默认保存断点并保持等待；
+无人值守翻译通过机器检查后进入 `qa_generated`，可以直接导出。如果 Provider、内容合同或机器 QA 失败，默认保存断点并保持等待；
 使用 `--no-wait-on-error` 才会报错退出。不会静默切换 Provider。
 
 以下是需要人工复核参考文献边界的受监督模式。
@@ -173,7 +172,7 @@ paperlocale run paper.pdf --layout-mode legacy \
 修复已生成候选，然后重新 `qa` 和逐页复核。跨栏说明续文的识别已修正。
 源文字存在但未被引擎正确收集、图注的公式对象错位、扫描件/OCR 与复杂公式
 仍需专门核验；本版本不宣称任意未知版式均可无损自动完成。
-机器 QA 成功仍为 `qa_generated`，逐页视觉复核后才可 `accept`。
+机器 QA 成功后进入 `qa_generated` 并完成翻译。
 
 使用同一条可断点续跑命令推进初始化、片段收集、翻译、内容门禁、PDF 重建和全页 QA。使用本机 Codex 登录态：
 
@@ -274,7 +273,7 @@ paperlocale accept --run-dir runs/paper --reviewed-by "你的名字"
 paperlocale status --run-dir runs/paper
 ```
 
-运行中断后，重新执行同一条 `paperlocale run` 命令即可：清单会从最后完成的阶段继续，已通过门禁的译文会从 `translations.jsonl` 复用。同批个别译文失败时，其他合格结果仍会原子保存，失败候选和具体原因写入 `rejected_translations.jsonl`。翻译完成后的续跑可以省略 `--provider` 和 API 凭据。`run` 只推进到 `qa_generated`，不会自动记录人工验收；项目也不会在同一次运行中静默切换 Provider。
+运行中断后，重新执行同一条 `paperlocale run` 命令即可：清单会从最后完成的阶段继续，已通过门禁的译文会从 `translations.jsonl` 复用。同批个别译文失败时，其他合格结果仍会原子保存，失败候选和具体原因写入 `rejected_translations.jsonl`。翻译完成后的续跑可以省略 `--provider` 和 API 凭据。`run` 在机器核验通过后以 `qa_generated` 完成。已有运行沿用清单记录的 Provider。
 
 如果失败片段确实不是可翻译正文，例如纯公式或作者姓名串，不要添加“公式：”
 等虚构中文，也不要放宽全局中文门禁。人工检查原文和失败候选后，显式确认透传：

@@ -107,16 +107,16 @@ Install the exact public release with:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.9"
+python -m pip install "paperlocale[layout]==0.8.10"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
-PaperLocale 0.8.9 detects journals from publication information on the first page
-and improves preservation of citations, scientific symbols, and rotated figure
-captions. New translations use the built-in atmospheric-science glossary 2.0.0 by
-default. The macOS download
-includes a matching CLI wheel and setup command. See the [release notes](docs/releases/v0.8.9.md) and
+PaperLocale 0.8.10 improves inline formula and protected page rendering and
+omits reviewer annotations from translated PDFs. The macOS app can remember an
+official OpenAI API key in Keychain and shows a readable translation progress log.
+New translations use atmospheric-science glossary 2.0.0 by default. The macOS
+download includes a matching CLI wheel and setup command. See the [release notes](docs/releases/v0.8.10.md) and
 [macOS setup instructions](macos/README.md). To install this checkout from source,
 use `python -m pip install ".[layout]"`.
 
@@ -165,15 +165,15 @@ New runs default to `codex-local`, model `gpt-6-sol`, and reasoning effort
 recorded model. After machine QA passes, the candidate is also saved beside the
 source as `paper_translated_by_paperlocale.pdf`. An existing unrelated file is
 never overwritten. The terminal prints the error cause, location, and recovery
-step immediately, including when a run remains waiting. Human visual review and
-`paperlocale accept` are still required.
+step immediately, including when a run remains waiting. Use the optional
+`paperlocale accept` command if you want to record human visual review.
 
 Paragraph and preserved modes compress the final PDF's page content streams
 losslessly and discard unused PDF objects before the final preservation checks.
 
-`qa_generated` remains a machine-checked candidate requiring visual acceptance.
-This is not a guarantee for arbitrary PDFs: scanned pages, rotated body text, or
-layouts that cannot pass safety checks remain waiting. See the detailed
+`qa_generated` marks completion after machine checks. Scanned pages, rotated
+body text, and other layouts that fail the preservation checks remain waiting.
+See the detailed
 [scope and recovery guide](docs/PRESERVED_LAYOUT.zh-CN.md).
 
 ### OpenAI API
@@ -224,8 +224,8 @@ unchanged with an audit record. A "complete candidate PDF" therefore means that
 all pages and collected segments are closed, not that formulas, references, or
 unsafe fragments are forcibly converted to Chinese.
 
-Unattended mode does not fabricate human visual acceptance: the final state is
-still `qa_generated`. Provider, content-contract, or machine-QA failures save
+A successful unattended run finishes in `qa_generated`. Provider,
+content-contract, or machine-QA failures save
 progress and keep the process waiting by default. Use `--no-wait-on-error` for
 explicit failure exits. PaperLocale never silently switches providers.
 
@@ -252,7 +252,7 @@ with `restore-reference-layout --run-dir runs/paper`, then rerun QA and review.
 Cross-column publisher continuations are no longer treated as bibliography.
 This release does not guarantee lossless output for every unknown layout:
 OCR/scans, uncollected source text, formula placement and caption formatting
-still require review. Successful machine QA remains `qa_generated`, not `accept`.
+still require review. Successful machine QA completes the translation in `qa_generated`.
 
 Use the same resumable command to initialize the run, collect layout segments,
 translate, validate, rebuild, and generate all-page QA:
@@ -285,9 +285,8 @@ If a stage fails, rerun the same `paperlocale run` command. The manifest resumes
 from the last completed stage and every accepted segment is reused, including
 valid rows from a batch that also produced rejected candidates. Those candidates
 and their contract errors are stored in `rejected_translations.jsonl`.
-The command deliberately stops at `qa_generated`; it never records human
-acceptance. Once translation is complete, a resume command does not need
-`--provider` or API credentials.
+The command completes in `qa_generated` after machine checks. Resume commands
+can omit `--provider` and API credentials once translation is complete.
 
 If a rejected segment is genuinely non-translatable, such as a pure formula or
 an author-name list, confirm it explicitly instead of adding artificial Chinese

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.8.10 — 2026-11-30
+
+- Preserve verified inline formula glyphs when a paragraph mixes standard PDF fonts with embedded fonts.
+- Preserve the original colors of vector Forms and avoid redrawing protected graphics where footer regions overlap.
+- Omit PDF reader annotations from translations and quality-check previews while retaining document links and native page content.
+- Remember official OpenAI API keys in macOS Keychain and allow users to remove the saved key in Translation Settings.
+- Show readable progress and actionable errors in the macOS progress pane. Finish the translation as soon as machine checks pass.
+- See [installation and release details](docs/releases/v0.8.10.md).
+
 ## 0.8.9 — 2026-11-27
 
 - Prefer first-page publication DOI and journal masthead over affiliation text and recognize eight additional journals, including Atmospheric Chemistry and Physics.

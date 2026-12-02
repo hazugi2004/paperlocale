@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.17 — 2026-12-02
+
+- Keep inline superscripts with comma-separated labels attached to their base and subscript when reflowing translated paragraphs. Preserve the original glyphs and vertical positions, including signed subscripts.
+- See [installation and release details](docs/releases/v0.8.17.md).
+
 ## 0.8.16 — 2026-12-02
 
 - Use BabelDOC 0.8.1 and PyMuPDF 1.28.2 for whole-paper layout. The macOS installer puts pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2 in a separate legacy environment.

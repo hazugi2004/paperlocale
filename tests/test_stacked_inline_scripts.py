@@ -9,7 +9,7 @@ from paperlocale.paragraph_layout import bind_inline_glyphs, fit_paragraph
 from paperlocale.source_layout import extract_layout, load_plan, save_json, units_from_plan
 
 
-def write_fixture(path, lower_offset, *, compound=False):
+def write_fixture(path, lower_offset, *, compound=False, qualifier_labels=None):
     """在一个 PDF 文本对象内写入两组上下标和相邻常规正文（坐标单位 pt）。"""
     with fitz.open() as doc:
         page = doc.new_page(width=400, height=300)
@@ -20,7 +20,14 @@ def write_fixture(path, lower_offset, *, compound=False):
             commands.append(f'/{font} {size} Tf 1 0 0 1 {x} {page.rect.height-y} Tm <{text.encode().hex()}> Tj')
             return x + fitz.get_text_length(text, fontsize=size, fontname=font)
 
-        if compound:
+        if qualifier_labels:
+            x = draw(40, 80, 'We compared Tr', 10)
+            for (upper, lower), tail in zip(qualifier_labels, ('and Tr', 'in spring.')):
+                right = draw(x, 76.4, upper, 7)
+                bottom = draw(x, 80+lower_offset, lower, 7)
+                x = draw(max(right, bottom)+2.2, 80, tail, 10)
+            draw(40, 122, 'We compared v, fut across sites.', 10)
+        elif compound:
             x = draw(40, 80, 'We compared LMF', 10)
             for variable in ('Ta', 'SM'):
                 right = draw(x, 76.4, 't', 7)
@@ -97,7 +104,7 @@ class StackedInlineScriptTests(unittest.TestCase):
             self.assertEqual(old, restored)
             current = extract_layout(path, paragraph=True)
             unit = next(u for u in units_from_plan(current, paragraph=True) if 'We compared' in u['source'])
-            self.assertEqual(current['script_geometry_revision'], 6)
+            self.assertEqual(current['script_geometry_revision'], 7)
             self.assertIn('We compared {v0} and {v1} between sites.', unit['source'])
             self.assertEqual([a['text'] for a in unit['anchors'][:2]], ['LMFt-TaTot', 'LMFt-SMpre-Tr'])
             units = units_from_plan(current, paragraph=True)
@@ -110,6 +117,38 @@ class StackedInlineScriptTests(unittest.TestCase):
                 self.assertAlmostEqual(top[0], bottom[0], places=2)
                 self.assertLess(top[1], base[1])
                 self.assertGreater(bottom[1], base[1])
+
+    def test_comma_separated_upper_labels_keep_both_scripts_and_release_adjacent_prose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'periods.pdf'
+            write_fixture(path, 2.7, qualifier_labels=(('v, his', 'k'), ('v, fut', 'k-1')))
+            old = extract_layout(path, paragraph=True, script_geometry=6)
+            checkpoint = Path(tmp)/'previous.json'
+            save_json(checkpoint, old)
+            restored, old_units = load_plan(path, checkpoint, paragraph=True)
+            self.assertEqual(old, restored)
+            self.assertFalse(any(a['text']=='Trv, futk-1' for u in old_units for a in u['anchors']))
+            units = units_from_plan(extract_layout(path, paragraph=True), paragraph=True)
+            unit = next(u for u in units if 'in spring.' in u['source'])
+            self.assertIn('We compared {v0} and {v1} in spring.', unit['source'])
+            self.assertEqual([a['text'] for a in unit['anchors']], ['Trv, hisk', 'Trv, futk-1'])
+            self.assertTrue(any('We compared v, fut across sites.' in u['source'] for u in units))
+            bind_inline_glyphs(path, [unit])
+            for anchor in unit['anchors']:
+                base, top = [g['origin'] for g in anchor['glyphs'][:3:2]]
+                bottom = next(g['origin'] for g in anchor['glyphs'] if g['text']=='k')
+                self.assertAlmostEqual(top[0], bottom[0], places=2)
+                self.assertLess(top[1], base[1])
+                self.assertGreater(bottom[1], base[1])
+
+    def test_comma_outside_the_upper_label_does_not_join_the_scripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'punctuation.pdf'
+            write_fixture(path, 2.7, qualifier_labels=(('v,', 'k'), ('v, fut', 'k,m')))
+            units = units_from_plan(extract_layout(path, paragraph=True), paragraph=True)
+            anchors = [a['text'] for u in units for a in u['anchors']]
+            self.assertNotIn('Trv,k', anchors)
+            self.assertNotIn('Trv, futk,m', anchors)
 
     def test_lower_word_on_different_line_is_not_a_second_script(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -72,14 +72,14 @@ v0.4.0 网页桥接的操作与额度边界见
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.16"
+python -m pip install "paperlocale[layout]==0.8.17"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
 当前源码的 `layout` 依赖组用于整篇翻译。旧模式的安装方法见下方兼容环境说明。
 
-PaperLocale 0.8.16 可核对中文译文将十年跨度换算为年数的结果，识别括号内跨行的并列编号，并按原文的字体与行距恢复断开的植物学名。引文中的作者姓氏跨行时，程序依据同文完整拼写还原姓氏，保留原姓中的连字符。行内分式、上下标、网址点击区域和地图图层的位置保留也已改进。macOS 安装器为整篇保版安装 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。旧任务在独立环境中使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新翻译使用大气科学术语库 2.1.4。[发行说明](docs/releases/v0.8.16.md) · [macOS 安装步骤](macos/README.md)
+PaperLocale 0.8.17 在提取和重排正文时完整保留上标含逗号的行内变量及其上下标。macOS 安装器为整篇保版安装 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。旧任务在独立环境中使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新任务使用大气科学术语库 2.1.4。[发行说明](docs/releases/v0.8.17.md) · [macOS 安装步骤](macos/README.md)
 
 从当前源码安装时，使用 `python -m pip install ".[layout]"`。
 

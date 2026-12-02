@@ -205,7 +205,7 @@ class EnclosedScriptFragmentsTests(unittest.TestCase):
             reviewed = _pdf(source)
             with patch('paperlocale.source_symbols.REVIEWED_BRACKET_OUTLINES', reviewed):
                 modern = extract_layout(source, paragraph=True)
-                self.assertEqual(modern['script_geometry_revision'], 6)
+                self.assertEqual(modern['script_geometry_revision'], 7)
                 # 独立公式块会直接原样保留，段落块才在产品内合并锚点；这里
                 # 对同一块调用真实merge，核验两种消费路径得到相同完整字序。
                 parts = [p for b in modern['blocks'] for p in merge_inline_parts(b['parts'])]

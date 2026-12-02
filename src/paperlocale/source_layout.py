@@ -122,11 +122,11 @@ def _superscript(span, line, *, paragraph=False):
     return span['size'] < .95*size or span['origin'][1] < baseline-.2*size
 
 
-def _join_stacked_scripts(previous, following, *, compound=False):
+def _join_stacked_scripts(previous, following, *, compound=False, qualified_upper=False):
     """同一变量的上、下标可在两个原生行中从同一 x 起笔，后一个行还可带正文。
 
     以基字的真实基线和字号判断：上下两组小字一高一低，且都紧贴该基字右侧。
-    仅标记变量及两组脚本的原字形。逗号、下一个变量和后续正常字号文字分别处理。
+    仅标记变量及两组脚本的原字形。正文标点、下一个变量和后续正常字号文字分别处理。
     """
     if (not previous or tuple(previous['dir']) != (1, 0) or tuple(following['dir']) != (1, 0)
             or len(previous['spans']) < 2):
@@ -137,8 +137,15 @@ def _join_stacked_scripts(previous, following, *, compound=False):
         return [c for c in span['chars'] if not c['c'].isspace()]
 
     top, bottom = label(upper), label(lower)
+    # 同一小字号上标中的时段或情景标签可用逗号分隔（如 v, fut）。
+    # 只接受两侧均为字母的内部分隔符，仍由下方的双基线和基字位置确认归属。
+    qualifiers = False
+    if qualified_upper:
+        left, _, right = ''.join(c['c'] for c in upper['chars']).partition(',')
+        qualifiers = left.strip().isalpha() and right.strip().isalpha()
+    script_chars = bottom if qualifiers else top + bottom
     if not top or not bottom or any(c.get('_filled_fraction') for c in top + bottom) or not all(
-            c['c'].isalnum() or compound and c['c'] in '+−-' for c in top + bottom):
+            c['c'].isalnum() or compound and c['c'] in '+−-' for c in script_chars):
         return False
     spans = previous['spans']
     start = len(spans) - 1
@@ -1910,7 +1917,7 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False):
     return protected
 
 
-def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 9, frontmatter_after_cover: int = 4, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 4, middle_dot_names: bool = True, publisher_layout: int = 4, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 6, script_geometry: int = 6, author_details: bool = True, inline_fragments: int = 2, rotated_table_labels: bool = True, native_inline_math: int = 5, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 2, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
+def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 9, frontmatter_after_cover: int = 4, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 4, middle_dot_names: bool = True, publisher_layout: int = 4, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 6, script_geometry: int = 7, author_details: bool = True, inline_fragments: int = 2, rotated_table_labels: bool = True, native_inline_math: int = 5, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 2, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
     """收集所有可见文本块，自动分类并形成跨区域逻辑段落断点。
 
     图表矩形与书目通过源文几何提取；扫描页/旋转文字不猜测性 OCR。
@@ -2113,7 +2120,8 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                 for native in raw:
                     if (joined and joined[-1].get('lines') and native.get('lines') and
                             _join_stacked_scripts(joined[-1]['lines'][-1], native['lines'][0],
-                                                 compound=script_geometry >= 5)):
+                                                 compound=script_geometry >= 5,
+                                                 qualified_upper=script_geometry >= 7)):
                         joined[-1]['lines'].extend(native['lines'])
                         joined[-1]['bbox'] = list(fitz.Rect(joined[-1]['bbox']) | fitz.Rect(native['bbox']))
                     else:
@@ -2146,7 +2154,7 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                         old_baseline = max(s['origin'][1] for s in last['spans']) if last else 0
                         previous_text = ''.join(c['c'] for s in last['spans'] for c in s['chars']) if last else ''
                         if (vector_fractions and native_inline_math >= 4 and _join_stacked_scripts(
-                                last, line, compound=script_geometry >= 5)
+                                last, line, compound=script_geometry >= 5, qualified_upper=script_geometry >= 7)
                                 or last and tuple(line['dir']) == tuple(last['dir']) == (1,0)
                                 and re.search(r'[A-Za-zα-ωΑ-Ω]', previous_text)
                                 # 悬挂编号不是公式片段；保持独立，后续提取

@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -124,9 +125,11 @@ def load_domain_pack(identifier: str | Path, *, recorded_sha256: object = None) 
     if str(identifier) == "atmospheric-science" and recorded_sha256 not in (None, current.content_sha256):
         # 真实旧断点仅记录哈希（保版）或完整包身份（旧引擎）。按记录的
         # 字节身份选择随程序发布的旧包，未经确认的哈希仍由原有门禁拒绝。
-        archived = packs_root.joinpath("atmospheric-science-1.1.0")
-        with resources.as_file(archived) as root:
-            previous = _read_pack(root)
-        if previous.content_sha256 == recorded_sha256:
-            return previous
+        for archived in packs_root.iterdir():
+            if not re.fullmatch(r"atmospheric-science-[0-9]+\.[0-9]+\.[0-9]+", archived.name) or not archived.is_dir():
+                continue
+            with resources.as_file(archived) as root:
+                previous = _read_pack(root)
+            if previous.content_sha256 == recorded_sha256:
+                return previous
     return current

@@ -1,7 +1,7 @@
-"""为图片实例极多的无 Form 页面清除正文，保留原资源绑定。
+"""清除正文并保留密集图片的资源绑定与嵌套插图的原生绘制。
 
 MuPDF 1.25.2 的 redaction 为每次图片 Do 创建 Im1…Im65535，图片即使
-不变也会耗尽名字。本模块只处理已证实的这个边界；普通页仍调用原接口。
+不变也会耗尽名字。无 Form 的超限页采用文字过滤；有嵌套插图的页面保留未涉及的原 Form。
 这是 PaperLocale 的文字清除，不是通用隐私 redaction：链接及其他注释
 保持原样，不能声称清除了它们可能携带的文字/信息。最终完整性门禁不变。
 """
@@ -101,7 +101,10 @@ def _filter_dense_page(page, annotations):
             super().__init__()
             self.use_virtual_text_filter()
 
-        def text_filter(self, context, characters, length, trm, ctm, bbox):
+        def text_filter(self, context, characters, length, trm, ctm, bbox,
+                        render_mode=None, fill_alpha=None, stroke_alpha=None):
+            # 新版原生回调在相同字框之后传 Tr、ca、CA。正文按几何删除，
+            # 与原 redaction 一致，透明或用于裁剪的字形同样参与相交判断。
             return _text_intersects_redactions(trm, ctm, bbox, rectangles)
 
     native = page._pdf_page()
@@ -128,17 +131,31 @@ def _filter_dense_page(page, annotations):
 def apply_text_redactions(page):
     """清除正文并返回是否处理过注释；失败向上传播，不发布部分结果。
 
-    只有 fill-image 实例数达到 MuPDF 名字上限且无 Form 才启用新路径。
+    fill-image 实例数达到 MuPDF 名字上限且无 Form 时单独过滤文字。
     Form 可能复用在不同坐标，关闭实例化会误删或漏删其中一处，故含
-    Form 的页继续沿原 apply_redactions。每个 Form 有独立资源命名域，
+    Form 的页仍使用原生删除来分离各实例，再保留未涉及的原插图。
     整页图片总数超限并不代表各个域超限；不能据此拒绝原生支持的页面。
     """
     annotations = list(page.annots(types=(fitz.PDF_ANNOT_REDACT,)) or ())
     if not annotations:
         return False
     count = sum(kind == 'fill-image' for kind, _ in page.get_bboxlog())
-    if count < _RESOURCE_NAME_LIMIT or page.get_xobjects():
-        return page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
-                                     graphics=fitz.PDF_REDACT_LINE_ART_NONE,
-                                     text=fitz.PDF_REDACT_TEXT_REMOVE)
-    return _filter_dense_page(page, annotations)
+    forms = page.get_xobjects()
+    if count >= _RESOURCE_NAME_LIMIT and not forms:
+        return _filter_dense_page(page, annotations)
+    # 同时有嵌套 Form 和图片时，保留未涉及的原始插图调用。填色和替换
+    # 文字属于通用删除接口，不套用此处无填色的排版文字清除规则。
+    nested_figure = (count and any(parent for _, _, parent, _ in forms)
+                     and all(not values.get('fill') and not values.get('text')
+                             for values in (a._get_redact_values() for a in annotations)))
+    if nested_figure:
+        source = page.read_contents()
+        resources = fitz.mupdf.pdf_page_resources(page._pdf_page())
+        rectangles = _redaction_rectangles(annotations)
+    result = page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                                   graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                                   text=fitz.PDF_REDACT_TEXT_REMOVE)
+    if nested_figure:
+        from .redaction_forms import restore_untouched_forms
+        restore_untouched_forms(page, source, resources, rectangles)
+    return result

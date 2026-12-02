@@ -66,12 +66,16 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install layout dependencies and check startup
-        # 依赖求解成功不代表可启动：BabelDOC 曾因 bitstring 5 移除 BitStream 而
-        # 导入失败。真实执行版本命令，在 PR 阶段就检查这类传递依赖不兼容。
+        # 安装器将整篇引擎与旧断点引擎分开；两个实际命令各自在对应 venv 启动。
         run: |
-          python -m pip install ".[layout]"
-          python -m pip check
-          pdf2zh_next --version
+          python -m venv "$RUNNER_TEMP/layout"
+          "$RUNNER_TEMP/layout/bin/python" -m pip install ".[layout]"
+          "$RUNNER_TEMP/layout/bin/python" -m pip check
+          "$RUNNER_TEMP/layout/bin/babeldoc" --version
+          python -m venv "$RUNNER_TEMP/layout/legacy-layout"
+          "$RUNNER_TEMP/layout/legacy-layout/bin/python" -m pip install ".[legacy-layout]"
+          "$RUNNER_TEMP/layout/legacy-layout/bin/python" -m pip check
+          "$RUNNER_TEMP/layout/bin/python" -c "from paperlocale.workflow import _layout_provenance, _resolve_pdf2zh; p = _layout_provenance(_resolve_pdf2zh(None)); assert (p['pdf2zh_next_version'], p['babeldoc_version']) == ('2.9.0', '0.6.2'), p"
 
   unit-tests:
     strategy:

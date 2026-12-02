@@ -232,6 +232,7 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         else:
             protected.append(block)
     if paragraph:
+        from .citation_surnames import physical_fragments
         from .safe_text import separate_caption_edges
         protected = separate_caption_edges(source, protected, plan['blocks'],
                                            journal_family=(plan.get('journal') or {}).get('family'))
@@ -239,7 +240,7 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         bind_inline_glyphs(source, units)
         # 逻辑网址可跨多行，只删除各原字符片段所在区域，不清空跨行外接框。
         editable.extend(fragment for unit in units for part in unit['anchors']
-                        for fragment in part.get('url_fragments', [part]))
+                        for fragment in physical_fragments(part))
         # 段落框可包含原文绕排的独立公式，连续框合并后仍须避让其真实
         # 墨迹。只增加运行时障碍，不改变源计划、分段ID或已有译文缓存。
         from .font_geometry import source_anchor_ink_rectangles
@@ -273,12 +274,25 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         if manifest.get('domain_sha256') not in (None, domain.content_sha256):
             raise ValueError('恢复时领域包发生变化')
     emit_progress("预检正文删除与公式保留", .10)
-    reference_bytes = prepare_source_layer(source, editable, protected, erase_regions)
-    moving_math = [anchor for unit in units for anchor in unit['anchors'] if anchor.get('strokes')]
+    from .inline_vectors import remove_strokes
+    source_layer = source
     stroke_removal = []
-    if moving_math:
-        from .inline_vectors import remove_strokes
-        reference_bytes, stroke_removal = remove_strokes(reference_bytes, moving_math)
+    filled_anchors, line_anchors = [], []
+    moving_math = [a for unit in units for a in unit['anchors'] if a.get('strokes')]
+    for anchor in moving_math:
+        if any(stroke['drawing']['type'] == 'f' for stroke in anchor['strokes']):
+            filled_anchors.append(anchor)
+        else:
+            line_anchors.append(anchor)
+    if filled_anchors:
+        # MuPDF 擦除文字时会从两个端点重新计算 re 的宽高。必须在此之前
+        # 以源操作数和图形状态唯一定位填充横线；原件仍单独参与最终核验。
+        with open_source_pdf(source) as original:
+            source_layer, stroke_removal = remove_strokes(original.tobytes(), filled_anchors)
+    reference_bytes = prepare_source_layer(source_layer, editable, protected, erase_regions)
+    if line_anchors:
+        reference_bytes, removed_lines = remove_strokes(reference_bytes, line_anchors)
+        stroke_removal.extend(removed_lines)
     preflight = {'status': 'preflight_passed', 'source_sha256': manifest['source_sha256'],
                  'layout_plan_sha256': plan_hash, 'logical_group_count': len(units),
                  'checks': ['source_identity', 'layout_identity', 'inline_font_binding',

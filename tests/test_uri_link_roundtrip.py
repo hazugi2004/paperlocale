@@ -49,6 +49,26 @@ def _placement(target_page, rectangle, shift):
 
 
 class UriLinkRoundtripTests(unittest.TestCase):
+    def test_uri_without_scheme_keeps_pdf_action_across_pages(self):
+        # PDF 明确声明 /URI，但 MuPDF 将无协议目标的高级视图表示成 LINK_LAUNCH。
+        uri = 'www.example.org/field-data'
+        data = _source_with_uri(uri, indirect_annots=True)
+        placements = [_placement(1, [35, 41, 60, 49], [5, 10]),
+                      _placement(2, [70, 41, 100, 49], [15, 40])]
+        with fitz.open(stream=data, filetype='pdf') as original, \
+                fitz.open(stream=data, filetype='pdf') as output:
+            original_link = original[0].get_links()[0]
+            self.assertEqual(original_link['kind'], fitz.LINK_LAUNCH)
+            expected = relocate_links(output, original, placements)
+            result = output.tobytes()
+        with fitz.open(stream=result, filetype='pdf') as written:
+            for number, page in enumerate(written, 1):
+                self.assertTrue(links_equal(expected[number], page.get_links()))
+                if number <= 2:
+                    moved, = [link for link in page.get_links() if link.get('file') == uri]
+                    self.assertEqual(written.xref_get_key(moved['xref'], 'A/S'), ('name', '/URI'))
+                    self.assertEqual(written.xref_get_key(moved['xref'], 'A/URI'), ('string', uri))
+
     def test_literal_delimiters_backslashes_unicode_and_plain_uri_roundtrip(self):
         urls = (
             'https://example.org/plain',

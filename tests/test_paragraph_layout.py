@@ -16,6 +16,25 @@ from paperlocale.domains import load_domain_pack
 
 
 class ParagraphTests(unittest.TestCase):
+    def test_printed_line_end_dash_in_an_attested_identifier(self):
+        from paperlocale.paragraph_layout import source_text, witnessed_identifiers
+
+        first = {'text': 'a maximum ND-', 'baseline': 100, 'page': 3, 'size': 10,
+                 'rect': [80,90,286,103], 'source_block': 'a', 'fixed': False}
+        second = {**first, 'text': 'VImax after snowmelt', 'baseline': 112,
+                  'rect': [45,102,286,115]}
+        words = witnessed_identifiers([{'parts': [{'text': 'NDVImax and ERA5-Land.'}]}])
+        broken = 'a maximum ND- VImax after snowmelt'
+        self.assertEqual(source_text([first, second], observed_identifiers=words),
+                         'a maximum NDVImax after snowmelt')
+        self.assertEqual(source_text([first, second]), broken)
+        for keys in (words | {'ND-VImax'}, words - {'NDVImax'}):
+            self.assertEqual(source_text([first, second], observed_identifiers=keys), broken)
+        for change in ({'source_block': 'b'}, {'page': 4}, {'baseline': 128},
+                       {'baseline': 100, 'rect': [289,90,330,103]}):
+            self.assertEqual(source_text([first, {**second, **change}], observed_identifiers=words),
+                             broken)
+
     def test_wrapped_data_field_uses_only_adjacent_lines_of_same_paragraph(self):
         from paperlocale.paragraph_layout import source_text
 
@@ -156,6 +175,36 @@ class ParagraphTests(unittest.TestCase):
         placed = fit_paragraph(unit,'Hello world',fitz.Font('china-s'),None,None)
         self.assertEqual(''.join(p['target'] for p in placed),'Hello world')
         self.assertTrue(all(not fitz.Rect(p['rect']).intersects(obstacle) for p in placed))
+
+    def test_horizontal_glyph_overhang_stays_in_frame_and_clear_of_obstacles(self):
+        from paperlocale.font_geometry import line_ink
+        from paperlocale.paragraph_layout import fit_paragraph
+
+        font = fitz.Font('china-s')
+        frame = {'page': 1, 'rect': [20, 20, 80, 32], 'size': 10, 'bold': False,
+                 'leading': 12, 'weight': 1, 'indent': 0}
+        unit = {'id': 'ink', 'source': 'j', 'anchors': [], 'frames': [frame]}
+        left = line_ink(font, 'j', 10)[0]
+        self.assertLess(left, 0)
+        for obstacle in (None, [20, 20, 26, 32]):
+            with self.subTest(obstacle=obstacle):
+                frame['obstacles'] = [obstacle] if obstacle else []
+                placed, = fit_paragraph(unit, 'j', font, 10, None)
+                edge = obstacle[2] if obstacle else frame['rect'][0]
+                self.assertAlmostEqual(placed['origin_x'] + left, edge, delta=.002)
+                self.assertEqual(placed['target'], 'j')
+
+        # f 的右侧墨迹超出进宽。框只够容纳进宽时，不能把越界字形写出去。
+        advance = font.text_length('f', fontsize=10)
+        right = line_ink(font, 'f', 10)[2]
+        self.assertGreater(right, advance)
+        frame['obstacles'] = []
+        frame['rect'][2] = frame['rect'][0] + (advance + right)/2
+        with self.assertRaisesRegex(ValueError, '无法放入段落框'):
+            fit_paragraph(unit, 'f', font, 10, None)
+        frame['rect'][2] = frame['rect'][0] + right
+        placed, = fit_paragraph(unit, 'f', font, 10, None)
+        self.assertAlmostEqual(placed['origin_x'] + right, frame['rect'][2])
 
     def test_full_width_citation_wraps_without_losing_original_glyphs(self):
         from paperlocale.paragraph_layout import fit_paragraph
@@ -465,6 +514,32 @@ class ParagraphTests(unittest.TestCase):
         parts=_parts({'lines':[{'spans':spans}]},1,[],paragraph=True)
         self.assertTrue(any('denotes' in p['text'] and not p['fixed'] for p in parts))
         self.assertTrue(any(p['text']=='2' and p['fixed'] for p in parts))
+
+    def test_wrapped_parenthesized_numbers_are_one_paragraph(self):
+        from paperlocale.paragraph_layout import paragraph_groups
+        from paperlocale.source_layout import load_plan, save_json, units_from_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)/'number-series.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page()
+                for y, text in [(100, 'Sensitivity increased in two dry clusters (1 and'),
+                                (112, '2) and declined elsewhere.'),
+                                (160, '1) First measure the daily flux.'),
+                                (172, '2) Then compare the monthly means.')]:
+                    page.insert_text((40, y), text, fontsize=10, fontname='tiro')
+                doc.save(source)
+            old = extract_layout(source, paragraph=True, reading_structure=5)
+            current = extract_layout(source, paragraph=True)
+            self.assertEqual(len(old['groups']), 4)
+            self.assertEqual(len(current['groups']), 3)
+            self.assertIn('(1 and 2) and', units_from_plan(current, paragraph=True)[0]['source'])
+            # 两物理块已经分开时，仍应只合并完整并列括注；真正的 1)、2) 分项独立。
+            grouped = paragraph_groups(old['blocks'], number_series=True)
+            self.assertEqual(grouped, [old['groups'][0]+old['groups'][1], *old['groups'][2:]])
+            saved = Path(tmp)/'old.json'
+            save_json(saved, old)
+            self.assertEqual(load_plan(source, saved, paragraph=True)[0], old)
 
     def test_list_item_boundary_and_abbreviation_keep_complete_paragraphs(self):
         with tempfile.TemporaryDirectory() as tmp:

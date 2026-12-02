@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from paperlocale.contracts import match_glossary, validate_translation
 from paperlocale.domains import load_domain_pack
@@ -15,7 +17,7 @@ class DomainPackTest(unittest.TestCase):
     def test_builtin_atmospheric_science_pack(self) -> None:
         pack = load_domain_pack("atmospheric-science")
         self.assertEqual(pack.pack_id, "atmospheric-science")
-        self.assertEqual(pack.version, "2.0.0")
+        self.assertEqual(pack.version, "2.1.4")
         self.assertEqual(len(pack.content_sha256), 64)
         self.assertGreaterEqual(len(pack.eval_cases), 5)
         for case in pack.eval_cases:
@@ -32,10 +34,35 @@ class DomainPackTest(unittest.TestCase):
         current = load_domain_pack("atmospheric-science", recorded_sha256="unknown")
         self.assertEqual((old.version, old.content_sha256), ("1.1.0", fingerprint))
         self.assertEqual(len(old.glossary), 18)
-        self.assertEqual(current.version, "2.0.0")
+        self.assertEqual(current.version, "2.1.4")
         source, target = "Potential evapotranspiration was estimated.", "估算了潜在蒸散量。"
         self.assertTrue(validate_translation(source, target, old))
         self.assertEqual(validate_translation(source, target, current), [])
+
+    def test_version_two_checkpoint_recovers_the_760_term_pack(self) -> None:
+        fingerprint = "efba76821f2d63f96d94025b6b62b82293302d981dcf0c0378405f51c87b52ad"
+        old = load_domain_pack("atmospheric-science", recorded_sha256=fingerprint)
+        self.assertEqual((old.version, old.content_sha256, len(old.glossary)), ("2.0.0", fingerprint, 760))
+
+    def test_newly_archived_pack_can_be_loaded_by_its_checkpoint_hash(self) -> None:
+        # 新版归档由数据目录命名；模拟后来发行的真实内容哈希，验证不必为每一版维护代码列表。
+        base = Path(__file__).resolve().parents[1] / "src/paperlocale/packs/atmospheric-science"
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            packs = package / "packs"
+            current = packs / "atmospheric-science"
+            archived = packs / "atmospheric-science-12.4.3"
+            shutil.copytree(base, current)
+            shutil.copytree(base, archived)
+            manifest = json.loads((archived / "manifest.json").read_text(encoding="utf-8"))
+            manifest["version"] = "12.4.3"
+            (archived / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (packs / "atmospheric-science-draft").mkdir()
+            expected = load_domain_pack(archived)
+            with patch("paperlocale.domains.resources.files", return_value=package):
+                actual = load_domain_pack("atmospheric-science", recorded_sha256=expected.content_sha256)
+                self.assertEqual(actual, expected)
+                self.assertEqual(load_domain_pack("atmospheric-science"), load_domain_pack(current))
 
     def test_matching_uses_surface_variants_and_full_terms(self) -> None:
         pack = load_domain_pack("atmospheric-science")

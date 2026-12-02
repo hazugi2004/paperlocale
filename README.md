@@ -75,7 +75,7 @@ every candidate remains marked for manual domain review.
 
 ## Install
 
-Python 3.10–3.13 and Poppler's `pdftoppm` are required for the complete workflow.
+Whole-paper translation uses Python 3.11–3.13, BabelDOC 0.8.1 and PyMuPDF 1.28.2. PDF QA also requires Poppler's `pdftoppm`.
 Stable PaperLocale releases are published on PyPI through attested Trusted
 Publishing. The audited maintainer procedure and release evidence are documented in
 [docs/PYPI_PUBLISHING.zh-CN.md](docs/PYPI_PUBLISHING.zh-CN.md).
@@ -107,18 +107,12 @@ Install the exact public release with:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.10"
+python -m pip install "paperlocale[layout]==0.8.16"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
-PaperLocale 0.8.10 improves inline formula and protected page rendering and
-omits reviewer annotations from translated PDFs. The macOS app can remember an
-official OpenAI API key in Keychain and shows a readable translation progress log.
-New translations use atmospheric-science glossary 2.0.0 by default. The macOS
-download includes a matching CLI wheel and setup command. See the [release notes](docs/releases/v0.8.10.md) and
-[macOS setup instructions](macos/README.md). To install this checkout from source,
-use `python -m pip install ".[layout]"`.
+PaperLocale 0.8.16 checks decade-to-year conversions in Chinese, keeps parenthetical number series together across lines, and rejoins wrapped botanical names when their typography supports the original spelling. It also restores a cited surname split across lines when the intact spelling recurs in the source, preserving genuine hyphens. Layout improvements cover inline fractions, subscripts, clickable links and protected map graphics. The macOS installer uses BabelDOC 0.8.1 with PyMuPDF 1.28.2 for whole-paper layout. Legacy layout runs in a separate environment with pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2. New translations use atmospheric-science glossary 2.1.4. See the [release notes](docs/releases/v0.8.16.md) and [macOS setup instructions](macos/README.md). To install this checkout from source, use `python -m pip install ".[layout]"`.
 
 ## Quick start
 
@@ -198,7 +192,20 @@ content error.
 
 ## Legacy workflow
 
-The examples below select `--layout-mode legacy`; existing runs retain their engine.
+The examples below select `--layout-mode legacy`. Existing runs retain their engine.
+The macOS installer provides a second environment for pdf2zh-next 2.9.0,
+BabelDOC 0.6.2 and PyMuPDF 1.25.2. To set up both modes from this checkout,
+install `.[layout]` in a virtual environment, activate it, then run:
+
+```bash
+python -m venv "$VIRTUAL_ENV/legacy-layout"
+"$VIRTUAL_ENV/legacy-layout/bin/python" -m pip install ".[legacy-layout]"
+```
+
+The CLI runs a legacy job in that environment, including QA and PDF repairs.
+An explicit `--pdf2zh-bin` selects the checkpoint's engine. Without the managed
+environment, install the same PaperLocale version with `[legacy-layout]` next to
+that executable. A standalone legacy environment also supports Python 3.10.
 
 
 For a single non-interactive command that produces a complete candidate PDF,
@@ -475,7 +482,7 @@ python -m unittest discover -s tests -v
 After layout-engine upgrades, run the deterministic full-path smoke test:
 
 ```bash
-python -m pip install -e ".[layout,test]"
+python -m pip install -e ".[legacy-layout,test]"
 python scripts/layout_smoke.py \
   --output tmp/layout-smoke-001 \
   --demo-gif tmp/layout-smoke-001.gif
@@ -483,7 +490,7 @@ python scripts/layout_smoke.py \
 
 The script intentionally stops before visual acceptance and prints the comparison image to inspect.
 The scheduled compatibility workflow repeats this real CLI check weekly against
-the newest `pdf2zh-next` release allowed by the declared dependency range.
+the pinned legacy engine and its current transitive dependencies.
 
 For a local collection of publisher PDFs, run the source-layer preflight without
 calling a translation model:

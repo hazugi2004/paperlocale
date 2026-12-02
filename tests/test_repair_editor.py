@@ -20,8 +20,10 @@ class RepairEditorTests(unittest.TestCase):
         plan = root/'layout_plan.json'; plan.write_text('{}')
         source = 'CDHE is shown in {v0}.'; sid = segment_id(source)
         domain = load_domain_pack('atmospheric-science')
+        # 整篇引擎在写入 layout_plan 时同时记录 layout_mode。历史双阶段清单缺少该字段。
         manifest = {'source_pdf':str(source_pdf), 'source_sha256':digest(source_pdf),
-                    'layout_plan':str(plan), 'status':'collected', 'translation_provider':{'provider':'test'}}
+                    'layout_mode':'paragraph', 'layout_plan':str(plan), 'status':'collected',
+                    'translation_provider':{'provider':'test'}}
         (root/'run_manifest.json').write_text(json.dumps(manifest))
         (root/'repair_context.json').write_text(json.dumps({'source_sha256':digest(source_pdf),
             'layout_plan_sha256':digest(plan), 'domain':domain.pack_id,

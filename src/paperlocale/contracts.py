@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .domains import DomainPack, GlossaryEntry
-from .quantities import find_quantities, hide_spans, standalone_units
+from .quantities import Quantity, find_quantities, hide_spans, standalone_units
 
 FORMULA_RE = re.compile(r"\{v\d+\}")
 STYLE_RE = re.compile(r"<style\s+id=['\"]\d+['\"]>|</style>", re.IGNORECASE)
@@ -393,6 +393,32 @@ def _quantity_validation_text(text: str) -> str:
     )
 
 
+# decade 按十年计算。仅规范有明确整数的独立时间跨度，不动年代名称、
+# 约数、复合频率单位或原译文。中文全写的整十年也能与阿拉伯数字核对。
+_INTEGER_DURATION = r"(?:[0-9]+\s*[–—~-]\s*)?[0-9]+\s*(?:[-‑]\s*)?"
+_PLAIN_DECADE_DURATION = re.compile(_INTEGER_DURATION + r"(?P<unit>decades?|个?十年)", re.IGNORECASE)
+_ENGLISH_YEAR_DURATION = re.compile(_INTEGER_DURATION + r"(?:years?|yr)", re.IGNORECASE)
+_CHINESE_DECADE_YEARS = re.compile(
+    r"(?<![0-9零〇一二两三四五六七八九十百千万亿数几多好个第每/／])"
+    r"(?:(?P<count>[一二两三四五六七八九])个十年|(?P<tens>[二三四五六七八九])?十年)"
+    r"(?![零〇一二两三四五六七八九十百千万亿代])"
+)
+_CHINESE_DIGIT = {character: digit for digit, character in enumerate("零一二三四五六七八九")} | {"两": 2}
+
+
+def _decade_duration(text: str, quantity: Quantity) -> re.Match[str] | None:
+    if quantity.unit != (("decade", 1),):
+        return None
+    return _PLAIN_DECADE_DURATION.fullmatch(text[quantity.start:quantity.end])
+
+
+def _quantity_validation_key(text: str, quantity: Quantity) -> str:
+    if _decade_duration(text, quantity) is None:
+        return quantity.signature
+    years = "–".join(value.lstrip("0") + "0" for value in quantity.values)
+    return years + " yr"
+
+
 def validate_translation(
     source: str,
     target: str,
@@ -438,9 +464,21 @@ def validate_translation(
     quantity_source = _quantity_validation_text(source)
     quantity_target = _quantity_validation_text(target)
     source_quantities = scientific_quantities(quantity_source)
+    source_decade_keys = {_quantity_validation_key(quantity_source, q) for q in source_quantities
+                          if _decade_duration(quantity_source, q)}
     target_quantities = scientific_quantities(quantity_target)
-    required = Counter(q.signature for q in source_quantities)
-    available = Counter(q.signature for q in target_quantities)
+    if source_decade_keys:
+        # 复用首次解析的范围，防止把“每十年2.77次”中的分母当成独立持续时间。
+        def spell_out_years(match: re.Match[str]) -> str:
+            if any(q.start < match.end() and q.end > match.start() for q in target_quantities):
+                return match[0]
+            years = 10 * _CHINESE_DIGIT[match['count'] or match['tens'] or '一']
+            return f"{years} 年"
+
+        quantity_target = _CHINESE_DECADE_YEARS.sub(spell_out_years, quantity_target)
+        target_quantities = scientific_quantities(quantity_target)
+    required = Counter(_quantity_validation_key(quantity_source, q) for q in source_quantities)
+    available = Counter(_quantity_validation_key(quantity_target, q) for q in target_quantities)
     missing_quantities = required - available
     if missing_quantities:
         errors.append(f"quantity 数值/单位配对缺失或改变：{dict(missing_quantities)!r}；译文配对：{dict(available)!r}")
@@ -467,9 +505,17 @@ def validate_translation(
     matched = required.copy()
     target_spans = []
     for quantity in target_quantities:
-        if matched[quantity.signature] > 0:
+        key = _quantity_validation_key(quantity_target, quantity)
+        if matched[key] > 0:
             target_spans.append((quantity.start, quantity.end))
-            matched[quantity.signature] -= 1
+            matched[key] -= 1
+        if require_cjk and key in required:
+            duration = _decade_duration(quantity_target, quantity)
+            surface = quantity_target[quantity.start:quantity.end]
+            if (duration and duration['unit'] != '个十年'
+                    or key in source_decade_keys and _ENGLISH_YEAR_DURATION.fullmatch(surface)):
+                errors.append(f"quantity 十年时间跨度须用自然中文：{surface!r}，"
+                              "例如将 2 decades 译为 20 年。")
     target_free = hide_spans(quantity_target, target_spans)
     source_remaining = protected_counts(source_free, domain=domain)
     target_remaining = protected_counts(target_free)

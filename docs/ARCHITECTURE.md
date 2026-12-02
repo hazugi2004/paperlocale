@@ -73,14 +73,14 @@ Codex Provider 只在本机调用官方 CLI 或 SDK，并使用只读沙箱。AP
 
 ## 上游版面接口边界
 
-当前生产路径以 `pdf2zh-next 2.x` 的 `CLITranslator` 标准输入/输出契约为兼容基线，并已经在 `2.9.0` 上完成真实双阶段冒烟。等待上游讨论确认期间，PaperLocale 按该契约继续开发，但不把当前行为表述为上游长期承诺。
+默认整篇模式通过 BabelDOC 0.8.1 识别版面，使用 PyMuPDF 1.28.2 处理 PDF。旧模式通过独立环境中的 pdf2zh-next 2.9.0 使用 BabelDOC 0.6.2 与 PyMuPDF 1.25.2，以 `CLITranslator` 的标准输入和输出进行双阶段收集与重建。
 
 参考文献真正保持原版面对象依赖 BabelDOC 对“译文等于输入”返回值的正确识别。
 PaperLocale 已提交 [BabelDOC #610](https://github.com/funstory-ai/BabelDOC/issues/610)
 和 [PR #611](https://github.com/funstory-ai/BabelDOC/pull/611)，但在上游合并并发布前
 仍把重新排版风险列为已知边界，不在下游复制或覆盖 PDF 区域。
 
-依赖范围暂时固定为 `pdf2zh-next>=2.9,<3`。每周兼容性工作流会安装该范围内的最新版本，实际执行 `collect -> translate -> validate -> render -> qa`；失败时保留日志和 QA 产物，由维护者判断是上游接口变化还是运行环境问题，不静默切换版面引擎。
+每周兼容性工作流安装 `legacy-layout` 的固定引擎，实际执行 `collect -> translate -> validate -> render -> qa`。收集与重建分别读取实际执行的 pdf2zh-next 版本及该环境的 BabelDOC 版本，同一运行的两个阶段须匹配。
 
 ## 领域包边界
 

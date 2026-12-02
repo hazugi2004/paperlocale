@@ -110,11 +110,13 @@ class CacheHandoffTest(unittest.TestCase):
                 self.assertEqual(report_path.read_bytes(),report_before)
 
     def test_builtin_atmospheric_upgrade_revalidates_old_cache(self):
-        for target, reusable in [('潜热通量上升。', True), ('热通量上升。', False)]:
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+        cases = [('1.1.0', '潜热通量上升。', True), ('1.1.0', '热通量上升。', False),
+                 ('2.0.0', '潜热通量上升。', True), ('2.0.0', '热通量上升。', False)]
+        for source_version, target, reusable in cases:
+            with self.subTest(source_version=source_version, target=target), tempfile.TemporaryDirectory() as tmp:
                 old, new, _, domain, plan, units, rows = self.prepare_import(
                     Path(tmp), 'Latent heat flux increased.', target)
-                archived = load_domain_pack('atmospheric-science-1.1.0')
+                archived = load_domain_pack(f'atmospheric-science-{source_version}')
                 manifest = json.loads((old/'run_manifest.json').read_text())
                 manifest['domain_sha256'] = archived.content_sha256
                 save_manifest(old, manifest)

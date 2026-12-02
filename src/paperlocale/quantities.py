@@ -18,7 +18,7 @@ for symbol, aliases in {
     'cm': ['厘米'], 'mm': ['毫米'], 'kg': ['千克', '公斤'], 'g': ['克'],
     's': ['秒', 'second', 'seconds'], 'min': ['分钟'], 'h': ['小时', 'hour', 'hours'],
     'd': ['天', '日', 'day', 'days'], 'yr': ['年', 'year', 'years'],
-    'event': ['events', '个事件', '次事件', '事件', '次'], 'decade': ['decades', '十年'],
+    'event': ['events', '个事件', '次事件', '事件', '次'], 'decade': ['decades', '十年', '个十年'],
     'Pa': ['帕', '帕斯卡'], 'hPa': ['百帕'], 'kPa': ['千帕'],
     'K': ['开尔文'], '°C': ['摄氏度', '℃'], '°F': ['华氏度', '℉'],
     '°': ['度'], '%': ['百分比', 'percent'], 'W': ['瓦', '瓦特'], 'MW': ['兆瓦'],
@@ -253,6 +253,11 @@ def standalone_units(text: str) -> list[tuple[int, int, str]]:
         if (re.fullmatch(r'second\s+event', fragment)
                 or re.fullmatch(r'second\s+year', fragment, re.I)
                 and re.search(r'\b(?:the|its|their|his|her|our|your)\s+$', text[:match.start()], re.I)):
+            continue
+        # 观测“every second day”指隔日一次。仅排除明确的序数频率；
+        # 单位表中的 second·day 或带数值的乘积仍按原量纲校验。
+        if (re.fullmatch(r'second\s+(?:day|hour|year)', fragment, re.I)
+                and re.search(r'\bevery\s+$', text[:match.start()], re.I)):
             continue
         # Gas-exchange meter 和 leaf area meter 是仪器名。只排除有
         # 明确仪器修饰语的 meter，保留米制长度和带幂的物理单位。

@@ -101,13 +101,22 @@ class InlineFragmentTests(unittest.TestCase):
 
     def test_script_variable_keeps_its_glyphs_but_adjacent_denotes_is_translatable(self):
         with tempfile.TemporaryDirectory() as directory:
-            source = self.make_script_source(Path(directory))
-            old = extract_layout(source, paragraph=True, inline_fragments=False)
+            root = Path(directory)
+            source = self.make_script_source(root)
+            # 旧计划的脚本几何为 4；版本 5 单凭上下标坐标已能独立分开 denotes。
+            # 只关 inline_fragments 会测试两代规则的混合配置，不能代表冻结旧计划。
+            old = extract_layout(source, paragraph=True, inline_fragments=False, script_geometry=4)
+            saved = root/'old-script.json'
+            save_json(saved, old)
+            rebuilt, _ = load_plan(source, saved, paragraph=True)
+            self.assertEqual(rebuilt, old)
             plan = extract_layout(source, paragraph=True)
             units = units_from_plan(plan, paragraph=True)
             self.assertIn('where {v0} denotes the final weighted value.', units[0]['source'])
             self.assertEqual([a['text'].replace('\n','') for a in units[0]['anchors']], ['Vwheati'])
             self.assertIn('Vwheatidenotes', ' '.join(a['text'].replace('\n','') for u in units_from_plan(old, paragraph=True) for a in u['anchors']))
+            modern_geometry = extract_layout(source, paragraph=True, inline_fragments=False, script_geometry=5)
+            self.assertEqual(self.sources(modern_geometry), self.sources(plan))
             chars = lambda p: Counter((c['text'], tuple(c['origin']), tuple(c['rect']))
                 for b in p['blocks'] for part in b['parts'] for c in part['chars'])
             self.assertEqual(chars(old), chars(plan))

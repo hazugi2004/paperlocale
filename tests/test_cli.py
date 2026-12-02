@@ -7,6 +7,8 @@ import unittest
 import contextlib
 import io
 import json
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +17,37 @@ from paperlocale.cli import _apply_run_provider_defaults, _initialize_or_load_ru
 
 
 class CliTest(unittest.TestCase):
+    def test_legacy_checkpoint_dispatches_qa_and_preserves_explicit_engine(self):
+        """旧清单的 QA 和显式旧模式均转移到兼容环境，整篇和已隔离进程留在原处。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "run_manifest.json"
+            manifest.write_text('{"status":"rendered"}')
+            external = root / "external" / "bin" / "pdf2zh_next"
+            compatible = subprocess.CompletedProcess([], 0, stdout=f"{__version__} 1.25.2\n")
+            args = build_parser().parse_args(["qa", "--run-dir", str(root)])
+            argv = ["paperlocale", "run", "a.pdf", "--run-dir", str(root),
+                    "--layout-mode", "legacy", "--pdf2zh-bin", str(external)]
+            managed = root / "legacy-layout" / "bin" / "python"
+            managed.parent.mkdir(parents=True)
+            managed.touch()
+            with (patch.object(sys, "prefix", str(root)),
+                  patch("importlib.metadata.version", return_value="1.28.2"),
+                  patch("subprocess.run", return_value=compatible),
+                  patch("os.execv") as dispatch):
+                cli._enter_legacy_environment(args)
+                self.assertEqual(dispatch.call_args.args[0], str(managed))
+                managed.unlink()
+                with patch.object(sys, "argv", argv):
+                    cli._enter_legacy_environment(build_parser().parse_args(argv[1:]))
+                self.assertEqual(Path(dispatch.call_args.args[0]), external.with_name("python").resolve())
+                self.assertEqual(dispatch.call_args.args[1][4:], argv[1:])
+                manifest.write_text('{"status":"rendered","layout_mode":"paragraph"}')
+                cli._enter_legacy_environment(args)
+                with patch("importlib.metadata.version", return_value="1.25.2"):
+                    cli._enter_legacy_environment(build_parser().parse_args(argv[1:]))
+                self.assertEqual(dispatch.call_count, 2)
+
     def test_no_qa_preserves_rendered_status_and_does_not_export_as_passed(self):
         args = build_parser().parse_args(["run", "source.pdf", "--run-dir", "run", "--no-qa"])
         manifest = {"status": "rendered", "layout_mode": "paragraph"}
@@ -60,7 +93,7 @@ class CliTest(unittest.TestCase):
         printed.assert_called_once_with(f"翻译完成，机器检查通过。译文 PDF：{output}")
 
     def test_package_version_matches_current_release(self) -> None:
-        self.assertEqual(__version__, "0.8.10")
+        self.assertEqual(__version__, "0.8.16")
 
     def test_inspect_old_cache_diagnostic_without_rewriting_checkpoint(self) -> None:
         """旧报告无需重新调用模型即可获得当前处置方法。查看不会改变诊断身份。"""
@@ -389,6 +422,7 @@ class CliTest(unittest.TestCase):
                 "rendered_pdf": str(run_dir / "render_output" / "translated.pdf"),
             }
             with (
+                patch("paperlocale.cli._enter_legacy_environment"),
                 patch(
                     "sys.argv",
                     [

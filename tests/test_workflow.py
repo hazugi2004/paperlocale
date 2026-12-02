@@ -768,6 +768,18 @@ class WorkflowTest(unittest.TestCase):
             ):
                 self.assertEqual(_resolve_pdf2zh(None), str(layout_cli))
 
+    def test_managed_legacy_environment_precedes_path(self) -> None:
+        """主环境未激活且 PATH 指向其他引擎时，优先使用安装器创建的兼容环境。"""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy-layout" / "bin" / "pdf2zh_next"
+            legacy.parent.mkdir(parents=True)
+            legacy.touch(mode=0o755)
+            with patch("paperlocale.workflow.sys.prefix", directory):
+                self.assertEqual(_resolve_pdf2zh(None), str(legacy))
+                self.assertEqual(_resolve_pdf2zh("/chosen/pdf2zh_next"), "/chosen/pdf2zh_next")
+
     def test_layout_version_probe_retries_one_cold_start_timeout(self) -> None:
         """干净安装的首次版本探测超时后，只重试一次并保留实际版本。"""
 
@@ -786,12 +798,9 @@ class WorkflowTest(unittest.TestCase):
                         timeout=60,
                     ),
                     successful_probe,
+                    subprocess.CompletedProcess([], 0, stdout="0.6.2\n", stderr=""),
                 ],
             ) as run_probe,
-            patch(
-                "paperlocale.workflow.importlib.metadata.version",
-                return_value="0.6.2",
-            ),
             patch(
                 "paperlocale.workflow.shutil.which",
                 return_value="/fake/pdf2zh_next",
@@ -799,7 +808,8 @@ class WorkflowTest(unittest.TestCase):
         ):
             provenance = _layout_provenance("/fake/pdf2zh_next")
 
-        self.assertEqual(run_probe.call_count, 2)
+        self.assertEqual(run_probe.call_count, 3)
+        self.assertEqual(run_probe.call_args.args[0][0], "/fake/python")
         self.assertEqual(provenance, self.layout_provenance)
 
     def test_domain_language_mismatch_is_rejected(self) -> None:

@@ -1,7 +1,7 @@
 name: Upstream layout compatibility
 
 on:
-  # 每周安装允许范围内的最新 pdf2zh-next，并用自有合成 PDF 验证真实 CLI 接口。
+  # 每周用自有合成 PDF 复核旧断点固定的双阶段 CLI 接口和传递依赖。
   # 手动入口用于上游发版后立即复核，无需等待下一次定时运行。
   schedule:
     - cron: "17 3 * * 1"
@@ -40,8 +40,8 @@ jobs:
             -o Acquire::https::Timeout=30
           timeout 5m sudo apt-get install --yes --no-install-recommends poppler-utils
 
-      - name: Install current layout integration
-        run: python -m pip install -e ".[layout,test]"
+      - name: Install legacy layout integration
+        run: python -m pip install -e ".[legacy-layout,test]"
 
       - name: Check layout engine startup
         # 直接显示启动报错，避免版本探测封装只留下退出码，丢失底层导入失败原因。

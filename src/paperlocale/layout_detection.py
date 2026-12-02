@@ -4,6 +4,7 @@
 网络/模型资源不可用时由外层等待恢复，不静默降级为纯文字猜测。
 """
 from collections.abc import Callable
+from importlib.metadata import version
 from pathlib import Path
 
 from .font_geometry import open_pdf_without_review_annotations
@@ -41,6 +42,8 @@ def detect_regions(source: Path, output: Path, *, page_progress: Callable[[int, 
                 if not rect.is_empty:
                     regions.append({'page': number, 'rect': list(rect),
                                     'kind': result.names[int(box.cls)], 'confidence': float(box.conf)})
+    # 记录本次真正执行视觉识别的依赖。复用旧断点时沿用旧记录，不把当前版本倒填为原识别版本。
     save_json(output, {'source_sha256': digest(source), 'model_sha256': digest(Path(model.model_path)),
+                       'babeldoc_version': version('BabelDOC'), 'pymupdf_version': version('PyMuPDF'),
                        'regions': regions})
     return regions

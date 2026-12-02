@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import pymupdf as fitz
 from pypdf import PdfReader
-from pypdf.generic import DictionaryObject, FloatObject, NameObject
+from pypdf.generic import ContentStream, DictionaryObject, FloatObject, NameObject
 from paperlocale.source_watermarks import set_page_stream
 from paperlocale.vector_precision import (restore_rectangles, restore_vector_precision,
                                          _same_resource, _SourceFloat, _protected_text_regions)
@@ -273,8 +273,17 @@ class VectorPrecisionTests(unittest.TestCase):
                  b'q 1 0 0 1 45.354 41.3812 cm 0 0 m 504.567 0 l S Q', None)],
                 b'q /Fm0 Do Q q /Fm1 Do Q')
             forms = result.pages[0]['/Resources']['/XObject']
-            self.assertEqual(forms['/Fm1'].get_data(), b'q Q')
-            self.assertIn(b'504.567 0 l S', forms['/Fm2'].get_data())
+            # 空 Form 的图形状态可省略，也可由一对 q/Q 包住；两版均须保留
+            # 原有两次调用，空 Form 不得执行任何绘制，横线只由第二个 Form 绘制。
+            calls = [args[0] for args, op in result.pages[0].get_contents().operations if op == b'Do']
+            self.assertEqual(calls, ['/Fm1', '/Fm2'])
+            empty = ContentStream(forms[calls[0]], result).operations
+            self.assertIn(empty, ([], [([], b'q'), ([], b'Q')]))
+            self.assertIn(b'504.567 0 l S', forms[calls[1]].get_data())
+            with fitz.open(root/'source.pdf') as a, fitz.open(root/'target.pdf') as b:
+                ink = a[0].get_pixmap(colorspace=fitz.csGRAY).samples
+                self.assertLess(min(ink), 255)
+                self.assertEqual(b[0].get_pixmap(colorspace=fitz.csGRAY).samples, ink)
             self.assertEqual(evidence['ambiguous_forms_unchanged'], 2)
             self.assertEqual(evidence['rectangles_restored'], 0)
             before = (root/'target.pdf').read_bytes()

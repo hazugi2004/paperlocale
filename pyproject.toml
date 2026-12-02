@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paperlocale"
-version = "0.8.10"
+version = "0.8.16"
 description = "Verified, layout-preserving academic PDF translation with pluggable providers and domain packs."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,8 +14,8 @@ authors = [{ name = "PaperLocale contributors" }]
 dependencies = [
   "fonttools>=4.55",
   "Pillow>=10",
-  # pdf2zh-next 2.9.x 当前要求 PyMuPDF<1.25.3；1.25.2 已通过真实两阶段版面测试。
-  "PyMuPDF>=1.25.2,<1.25.3",
+  # 主程序同时服务两种独立环境，具体 PyMuPDF 版本由各自的排版依赖约束。
+  "PyMuPDF>=1.25.2,<2",
   "pypdf>=6",
 ]
 keywords = [
@@ -41,10 +41,13 @@ paperlocale = "paperlocale.cli:main"
 
 [project.optional-dependencies]
 test = ["reportlab>=4"]
-layout = [
-  "pdf2zh-next>=2.9,<3",
-  # BabelDOC 0.6.x 导入 BitStream；bitstring 5 已移除此接口，会让 CLI 启动失败。
-  # 仅约束版面工具链；上游移除此接口依赖并通过真实版面测试后再放开上限。
+# 保版渲染会使用 MuPDF 的原生文本过滤接口，整篇环境须绑定实页验过的版本。
+layout = ["BabelDOC==0.8.1", "PyMuPDF==1.28.2"]
+legacy-layout = [
+  # 旧断点绑定收集时的两个引擎版本，渲染时必须重现同一组合。
+  "pdf2zh-next==2.9.0",
+  "BabelDOC==0.6.2",
+  # BabelDOC 0.6.2 导入 BitStream；bitstring 5 已移除此接口。
   "bitstring>=4.3,<5",
 ]
 

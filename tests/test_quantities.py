@@ -55,6 +55,27 @@ class QuantityTests(unittest.TestCase):
         self.assertEqual(validate_translation('mid-1960s', '1960年代中期'), [])
         self.assertEqual(validate_translation('15°N', '北纬15度'), [])
 
+    def test_standalone_decades_accept_exact_natural_chinese_years(self):
+        source = "These events occurred during the past 2 decades, including in 2018."
+        for duration in ("20年", "二十年", "2个十年", "两个十年"):
+            with self.subTest(duration=duration):
+                self.assertEqual(validate_translation(source, f"过去{duration}发生过这些事件，包括2018年。"), [])
+        for duration in ("2 decades", "20 years", "2十年", "2年", "200年", "几十年", "二十", "二十年代"):
+            with self.subTest(duration=duration):
+                self.assertTrue(any(error.startswith("quantity ") for error in
+                                    validate_translation(source, f"过去{duration}发生过这些事件，包括2018年。")))
+        self.assertEqual(validate_translation("A 2-decade record.", "为期20年的记录。"), [])
+        self.assertEqual(validate_translation("Over 1–2 decades.", "持续10–20年。"), [])
+
+    def test_decadal_rate_and_calendar_labels_keep_existing_rules(self):
+        source = "The rate was 2.77 events decade−1."
+        self.assertEqual(validate_translation(source, "频率为每十年2.77次事件。"), [])
+        self.assertTrue(validate_translation(source, "频率为每年2.77次事件。"))
+        self.assertEqual(validate_translation(
+            "The record covered 2 decades. " + source, "序列覆盖二十年，频率为每十年2.77次事件。"), [])
+        self.assertTrue(validate_translation("The record covered 20 years.", "序列覆盖2 decades。"))
+        self.assertEqual(validate_translation("The event occurred in the 1980s.", "事件发生于1980年代。"), [])
+
     def test_chinese_year_before_gwp_keeps_quantity_and_unit_boundaries(self):
         source = 'A 100-year GWP was a reasonable approximation.'
         target = '100年GWP在提出时是一种合理的近似。'
@@ -150,6 +171,13 @@ class QuantityTests(unittest.TestCase):
         self.assertTrue(validate_translation(source, target.replace('1年', '2年')))
         self.assertTrue(validate_translation('The unit is second·year.', '单位是年。'))
 
+    def test_alternating_observation_days_do_not_introduce_a_unit_product(self):
+        self.assertEqual(validate_translation(
+            'We conducted one campaign every second day, with two rounds per day.',
+            '每隔一天开展一次集中观测，观测日进行两轮测量。'), [])
+        self.assertTrue(validate_translation('The unit is second·day.', '单位是天。'))
+        self.assertTrue(validate_translation('Each measurement lasted 90 s.', '每次测量持续90天。'))
+
     def test_wet_day_hour_alternatives_are_not_a_divided_unit(self):
         self.assertEqual(validate_translation(
             'All-day/hour percentiles differ from wet-day/hour percentiles.',
@@ -212,6 +240,7 @@ class QuantityTests(unittest.TestCase):
         self.assertIn('500 hPa',prompt)
         self.assertEqual(schema['properties']['translations']['required'],['s1'])
         self.assertNotIn('original-hash',prompt)
+        self.assertIn("2 decades 译为 20 年或二十年", prompt)
 
     def test_gpt_prompt_preserves_the_complete_statistical_phrase(self):
         context = TranslationContext('en', 'zh-CN', load_domain_pack('atmospheric-science'))

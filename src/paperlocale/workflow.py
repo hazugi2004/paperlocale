@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.metadata
 import json
 import math
 import os
@@ -699,17 +698,24 @@ def _layout_provenance(executable: str) -> dict[str, str]:
         raise RuntimeError(
             f"无法读取 pdf2zh-next 版本，exit={completed.returncode}"
         )
-    try:
-        babeldoc_version = importlib.metadata.version("babeldoc")
-    except importlib.metadata.PackageNotFoundError as exc:
-        raise RuntimeError("当前 Python 环境无法读取 BabelDOC 版本") from exc
     resolved_executable = shutil.which(executable) or str(
         Path(executable).expanduser().resolve()
     )
+    # pdf2zh_next 由 pip 安装在兼容环境的 bin/Scripts 中。跟随入口符号链接，
+    # 但不 resolve 解释器，否则 venv 的 python 会被误当作基础 Python。
+    interpreter = _layout_python(resolved_executable)
+    try:
+        probe = subprocess.run(
+            [str(interpreter), "-I", "-c",
+             "from importlib.metadata import version; print(version('babeldoc'))"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"无法从旧排版环境读取 BabelDOC 版本：{interpreter}") from exc
     return {
         "executable": resolved_executable,
         "pdf2zh_next_version": match.group(1),
-        "babeldoc_version": babeldoc_version,
+        "babeldoc_version": probe.stdout.strip(),
     }
 
 
@@ -754,21 +760,32 @@ def initialize_run(
     return manifest
 
 
+def _layout_python(executable: str) -> Path:
+    resolved = shutil.which(executable) or executable
+    return Path(resolved).resolve().with_name("python.exe" if os.name == "nt" else "python")
+
+
 def _resolve_pdf2zh(executable: str | Path | None) -> str:
     if executable:
-        return str(executable)
-    resolved = shutil.which("pdf2zh_next")
-    if resolved:
-        return resolved
-
+        return os.path.expanduser(executable)
+    # macOS 安装器将旧引擎放在当前发布版本的独立 venv 中。即使用户 PATH
+    # 上有其他 pdf2zh_next，App 仍能复现旧断点绑定的引擎版本。
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    managed = shutil.which("pdf2zh_next", path=str(Path(sys.prefix) / "legacy-layout" / scripts))
+    if managed:
+        return managed
     # 直接执行 ``.venv/bin/python`` 不会自动把 ``.venv/bin`` 加入 PATH，
     # 但 pip 会把 pdf2zh_next 安装在该解释器旁边。检查这个确定位置可让
     # 已正确安装的隔离环境无需预先 activate，同时不跨环境猜测其他命令。
     sibling = Path(sys.executable).with_name("pdf2zh_next")
     if sibling.is_file():
         return str(sibling)
+    resolved = shutil.which("pdf2zh_next")
+    if resolved:
+        return resolved
     raise FileNotFoundError(
-        "未找到 pdf2zh_next；请安装兼容的 PDFMathTranslate-next/BabelDOC"
+        "未找到 pdf2zh_next；请在单独的虚拟环境安装 paperlocale[legacy-layout]，"
+        "并通过 --pdf2zh-bin 指定该环境的 pdf2zh_next"
     )
 
 
@@ -1291,6 +1308,9 @@ def _vector_drawing_key(drawing: dict[str, object]) -> tuple[object, ...]:
     # 以及任一点不同的曲线，都必须保留并参与身份核对。
     items = drawing.get('items')
     if drawing.get('type') == 'f' and items is not None:
+        # 纯填充会隐式闭合所有子路径。删除孤立移动点后，MuPDF 可能把
+        # closePath 从 False 变为 None；描边及填充加描边仍须比较闭合状态。
+        drawing = {**drawing, 'closePath': None}
         items = [item for item in items if not (
             item[0] == 'c' and len(item) == 5 and all(p == item[1] for p in item[2:]))]
     return tuple(normalized(items if key == 'items' else drawing.get(key)) for key in (

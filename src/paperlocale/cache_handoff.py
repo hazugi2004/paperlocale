@@ -42,9 +42,11 @@ def import_cache(old_root: Path, root: Path, plan: dict, units: list, domain) ->
     if migrating_atmospheric_pack:
         # 仅支持已知的内置包升级。下方逐段用新合同重验，旧版合格但缺少
         # 新术语的段落只进入拒收记录，留给正常翻译流程重新处理。
-        if (domain.pack_id != 'atmospheric-science' or domain.version != '2.0.0'
-                or domain.content_sha256 != load_domain_pack('atmospheric-science').content_sha256
-                or source_domain_hash != load_domain_pack('atmospheric-science-1.1.0').content_sha256):
+        source_pack = load_domain_pack('atmospheric-science', recorded_sha256=source_domain_hash)
+        target_pack = load_domain_pack('atmospheric-science', recorded_sha256=domain.content_sha256)
+        if (domain.pack_id != 'atmospheric-science' or source_pack.content_sha256 != source_domain_hash
+                or target_pack.content_sha256 != domain.content_sha256
+                or tuple(map(int, source_pack.version.split('.'))) >= tuple(map(int, target_pack.version.split('.')))):
             raise CacheImportError('缓存领域包不一致')
     path = old_root / 'layout_plan.json'
     if not path.is_file() or not (old_root / 'translations.jsonl').is_file():

@@ -160,6 +160,12 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
    若一个标记被重复，后续从句可用指代同一概念的词，不得再复制标记或改变对象。
    仍需返回完整 target，不能只返回差异或解释。
 """
+    duration_instruction = (
+        "独立的整数十年跨度按等值时间翻译，例如 2 decades 译为 20 年或二十年，"
+        "不要照抄英文或写成 2 十年。这一处允许改写 must_preserve 的数字/单位表面形式；每十年的频率及年代名称照常处理。\n   "
+        if context.target_language in {"zh-CN", "zh"}
+        else ""
+    )
     anchor_instruction = ("fixed_anchor_text 说明占位符在 PDF 中原样显示的内容（含括号）。占位符前后的信息须保持对应，不能把数值、单位或整句移过固定锚点来改变所属位置。"
                           "fixed_anchor_order 是 target 必须逐项保留的完整序列；相邻锚点也不得因中文语序交换。"
                           "原文先出现带锚点的被测量、后出现带锚点的仪器时，用两个分句：先写完整被测量，再说明所用仪器。"
@@ -180,7 +186,7 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
 3. 保留所有数字、正负号、单位、变量缩写、数据集名、URL、DOI 和引文标记。
    scientific_quantities 中数值与单位必须成对保留；允许km/千米、m/s/m s−1等
    等价表示，此规则优先于单位的表面形式要求；不得丢单位或进行单位倍率/温度换算。
-   统计分母的限定语须完整翻译；例如 event-occurring summer 指发生过事件的夏季。
+   {duration_instruction}统计分母的限定语须完整翻译；例如 event-occurring summer 指发生过事件的夏季。
    如有 denominator_for_review，须保留该原文分母短语，便于复核统计口径。
    scientific_literals 中的小数点、变量及运算符必须原样保留，只允许排版空白变化。
 4. 逐句完整翻译，不得用省略号、空缺或半句话代替原文；源文自身的异常标点需保留。

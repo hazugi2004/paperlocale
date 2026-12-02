@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.8.16 — 2026-12-02
+
+- Use BabelDOC 0.8.1 and PyMuPDF 1.28.2 for whole-paper layout. The macOS installer puts pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2 in a separate legacy environment.
+- Preserve the original geometry of inline fractions, subscripts, nested maps and protected page objects.
+- Rejoin wrapped scientific identifiers and botanical names using source text and typography. Keep parenthetical number series together when a closing number starts a new source line.
+- Restore line-broken surnames in citations when the intact spelling appears elsewhere in the source, preserving genuine hyphens.
+- Keep PDF link hit areas aligned with the visible address and include clearly labelled supplement notices in translated prose.
+- Fit text using its drawn bounds, check Chinese year equivalents of decade counts, and distinguish ordinal observation frequencies from physical units.
+- Extend the atmospheric-science glossary to 2.1.4 and keep the previously shipped glossary versions for existing runs.
+- See [installation and release details](docs/releases/v0.8.16.md).
+
 ## 0.8.10 — 2026-11-30
 
 - Preserve verified inline formula glyphs when a paragraph mixes standard PDF fonts with embedded fonts.

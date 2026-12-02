@@ -91,6 +91,7 @@ jobs:
           paperlocale domain-check atmospheric-science
           # 完整求解 layout extra，但不在发布准备作业中下载大型版面依赖。
           python -m pip install --dry-run "${WHEEL_PATH}[layout]"
+          python -m pip install --dry-run "${WHEEL_PATH}[legacy-layout]"
       - name: Preserve the verified distributions for the publish job
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

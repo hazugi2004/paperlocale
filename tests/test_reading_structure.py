@@ -6,6 +6,32 @@ import pymupdf as fitz
 from paperlocale.source_layout import extract_layout, load_plan, save_json
 
 class ReadingStructureTests(unittest.TestCase):
+    def test_supplement_availability_note_overrides_abandon_detection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder)/'article.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page()
+                for y, body in [(400, ' The supplement related to this article is available online at:'),
+                                (550, ' Issue 12, volume 3.')]:
+                    page.insert_text((40,y), 'Supplement.', fontname='tiit', fontsize=9)
+                    x = 40 + fitz.get_text_length('Supplement.', fontname='tiit', fontsize=9)
+                    page.insert_text((x,y), body, fontname='tiro', fontsize=9)
+                    if y == 400:
+                        page.insert_text((40,411), 'https://doi.org/10.5194/synthetic-supplement.',
+                                         fontname='tiro', fontsize=9)
+                doc.save(source)
+            with fitz.open(source) as doc:
+                blocks = [b for b in doc[0].get_text('blocks') if b[4].startswith('Supplement.')]
+            self.assertEqual(len(blocks), 2)
+            boxes = [{'page': 1, 'kind': 'abandon', 'rect': list(b[:4])} for b in blocks]
+            for version, expected in ((3, 'header-footer'), (4, 'body')):
+                plan = extract_layout(source, boxes, paragraph=True, publisher_layout=version)
+                notes = [b for b in plan['blocks'] if b['text'].startswith('Supplement.')]
+                self.assertEqual([b['kind'] for b in notes], [expected, 'header-footer'])
+                saved = Path(folder)/f'plan-{version}.json'
+                save_json(saved, plan)
+                self.assertEqual(load_plan(source, saved, boxes, paragraph=True)[0], plan)
+
     def test_pipe_authors_stay_original_and_headings_stay_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             source=Path(tmp)/'source.pdf'

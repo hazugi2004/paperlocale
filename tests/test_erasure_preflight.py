@@ -21,7 +21,7 @@ def expanded_math_fixture(path):
     """自造下伸数学字形；CFF 与 PDF 描述符指标不一致，模拟出版社字体。
 
     P 是测试符号，墨迹延伸到基线下 8 pt；正文的墨迹与它分离。
-    临时 CFF 指标归一化会扩大原提取字框，旧算法仍避让小框就会误删 P。
+    临时归一化会按真实轮廓修订下降部；MuPDF 各版呈现的搜索框可能不同。
     所有轮廓均自造，不复制论文或商业字体。
     """
     builder = FontBuilder(1000, isTTF=False)
@@ -83,15 +83,28 @@ class ErasurePreflightTests(unittest.TestCase):
                 editable = parts[1:]
                 working, _ = open_source_for_editing(source)
                 with working:
-                    self.assertGreater(working[0].search_for('P')[0].y1, parts[0]['rect'][3])
+                    # 从真正参与编辑的字体描述符验证下伸量。新版 MuPDF 的搜索框
+                    # 可以沿用原高度，无法代表 P 从基线一直延伸到 y=108 的墨迹。
+                    font, = [f[0] for f in original[0].get_fonts() if f[3] == 'FixtureMath']
+                    descriptor = int(original.xref_get_key(font, 'FontDescriptor')[1].split()[0])
+                    self.assertEqual(original.xref_get_key(descriptor, 'Descent')[1], '-180')
+                    self.assertEqual(working.xref_get_key(descriptor, 'Descent')[1], '-1000')
                 patches = safe_erase_rectangles(editable, protected, source)
                 result = prepare_source_layer(source, editable, protected, patches)
                 with fitz.open(stream=result, filetype='pdf') as output:
                     self.assertEqual(output[0].get_text().strip(), 'P')
                     # 既检查字符身份，也比较真实符号墨迹；不能靠保留隐藏文字过关。
                     clip = fitz.Rect(100, 100, 104, 108)
-                    self.assertEqual(original[0].get_pixmap(clip=clip, matrix=fitz.Matrix(4, 4)).samples,
-                                     output[0].get_pixmap(clip=clip, matrix=fitz.Matrix(4, 4)).samples)
+                    def pixels(page, region):
+                        return page.get_pixmap(clip=region, matrix=fitz.Matrix(4, 4), colorspace=fitz.csGRAY).samples
+
+                    underhang = fitz.Rect(100, 104, 104, 108)
+                    self.assertLess(parts[0]['rect'][3], underhang.y0)
+                    self.assertLess(min(pixels(original[0], underhang)), 255)
+                    self.assertEqual(pixels(original[0], clip), pixels(output[0], clip))
+                    prose = fitz.Rect(99, 109, 116, 119)
+                    self.assertLess(min(pixels(original[0], prose)), 255)
+                    self.assertEqual(min(pixels(output[0], prose)), 255)
 
     def test_missing_fixed_character_has_exact_location(self):
         with fitz.open() as document:

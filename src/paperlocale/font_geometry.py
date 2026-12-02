@@ -589,7 +589,7 @@ def open_pdf_without_review_annotations(source):
     """打开原坐标下的无批注工作视图，源 PDF 不写回。"""
     import pymupdf as fitz
 
-    document = fitz.open(source)
+    document = fitz.open(stream=source, filetype='pdf') if isinstance(source, bytes) else fitz.open(source)
     try:
         remove_review_annotations(document)
     except Exception:

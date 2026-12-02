@@ -17,10 +17,19 @@ import pymupdf as fitz
 
 from .contracts import DATA_FIELD_RE
 from .font_geometry import line_ink, _source_anchor_glyphs
-from .source_layout import CAPTION, APPENDIX_CAPTION, MAIN_HEADING, NO_LINE_START, NO_LINE_END, anchor_errors
+from .citation_surnames import physical_fragments, physical_placements, surname_tokens
+from .source_layout import CAPTION, APPENDIX_CAPTION, MAIN_HEADING, NO_LINE_START, NO_LINE_END, SCHEMELESS_HOST, anchor_errors
 
 
-def starts_paragraph(native_lines, preceding, line, *, dash_lists=False, structured_headings=False):
+def _closes_number_series(previous, following):
+    """原句在括号内的数字并列处换行，例如「clusters (1 and / 2) and ...」。"""
+    return (re.match(r'^\s*\d{1,3}\)(?:\s|$)', following) is not None
+            and re.search(r'\(\s*\d{1,3}(?:\s*,\s*\d{1,3})*\s*,?\s+(?:and|or)\s*$',
+                          previous, re.I) is not None)
+
+
+def starts_paragraph(native_lines, preceding, line, *, dash_lists=False, structured_headings=False,
+                     number_series=False):
     """原生块可包含多段；用首行缩进或额外行距划分，忽略同行上标碎片。"""
     if not preceding:
         return False
@@ -36,12 +45,13 @@ def starts_paragraph(native_lines, preceding, line, *, dash_lists=False, structu
     if baseline - previous_y < .6 * size:
         return False
     value = ''.join(c['c'] for s in line['spans'] for c in s['chars'])
-    # 悬挂列表的新编号相对正文是向左退回，而不是首行向右缩进。
-    # 即使PDF把上一条末行与下一条首行放在一个文本块，也必须分段。
-    if (dash_lists and re.match(r'^[–—]\s+[A-Za-z]', value) or
-            re.match(r'^(?:\(\d{1,3}\)|\d{1,3}[.)]|[a-z][.)]|[•●▪])(?:\s+[A-Za-z]|$)', value)):
-        return True
     prefix = ' '.join(''.join(c['c'] for s in l['spans'] for c in s['chars']) for l in preceding)
+    # 数字并列的右括号可恰在物理行首。只豁免前文已见「(数字 and/or」的情形；
+    # 段首缩进、行距、标题和真正的悬挂编号仍按原有几何检查处理。
+    if (dash_lists and re.match(r'^[–—]\s+[A-Za-z]', value) or
+            re.match(r'^(?:\(\d{1,3}\)|\d{1,3}[.)]|[a-z][.)]|[•●▪])(?:\s+[A-Za-z]|$)', value)
+            and not (number_series and _closes_number_series(prefix, value))):
+        return True
     if structured_headings and MAIN_HEADING.fullmatch(prefix.strip()):
         return True
     if re.match(r'^\d+(?:\.\d+)+\.?\s', prefix) and len(prefix.split()) <= 18:
@@ -73,7 +83,7 @@ def starts_paragraph(native_lines, preceding, line, *, dash_lists=False, structu
             baseline - previous_y > 1.65 * size)
 
 
-def paragraph_groups(blocks, *, section_boundaries=True, mixed_first_page=True, dash_lists=False, pipe_headings=False, structured_headings=False, appendix_captions=False, heading_styles=False, backmatter_structure=False, math_closures=False):
+def paragraph_groups(blocks, *, section_boundaries=True, mixed_first_page=True, dash_lists=False, pipe_headings=False, structured_headings=False, appendix_captions=False, heading_styles=False, backmatter_structure=False, math_closures=False, number_series=False):
     """正文与图注分别建立阅读链；缩进段首和标题是不可跨越的段落边界。"""
     groups = []
     # AGU 首页为窄侧栏加宽正文，按页面中线分类会把侧栏续行与摘要交错。
@@ -135,7 +145,11 @@ def paragraph_groups(blocks, *, section_boundaries=True, mixed_first_page=True, 
                 if kind == 'caption':
                     connect = (style and block['page'] == previous['page'] and
                                not (APPENDIX_CAPTION if appendix_captions else CAPTION).match(block['text']))
-                elif block.get('list_start') or dash_lists and re.match(r'^[–—]\s+[A-Za-z]', block['text']) or re.match(r'^(?:\(\d{1,3}\)|\d{1,3}[.)]|[a-z][.)]|[•●▪])\s+[A-Za-z]', block['text']):
+                elif (block.get('list_start') or dash_lists and re.match(r'^[–—]\s+[A-Za-z]', block['text'])
+                      or re.match(r'^(?:\(\d{1,3}\)|\d{1,3}[.)]|[a-z][.)]|[•●▪])\s+[A-Za-z]', block['text'])
+                      and not (number_series and previous['page'] == block['page']
+                               and abs(a.x0-b.x0) < .7*size and -.5*size <= b.y0-a.y1 < size
+                               and _closes_number_series(previous['text'], block['text']))):
                     connect = False
                 # 编号小节标题及独立公式之间的连接词各占原物理位置，
                 # 不能把正文分配到标题/“and”的短框中。
@@ -398,7 +412,7 @@ def bind_inline_glyphs(source, units):
     with open_source_pdf(source) as document:
         for unit in units:
             physical_anchors = ((index, fragment) for index, anchor in enumerate(unit['anchors'])
-                                for fragment in anchor.get('url_fragments', [anchor]))
+                                for fragment in physical_fragments(anchor))
             for index, anchor in physical_anchors:
                 page = document[anchor['page'] - 1]
                 # 只在匹配源链接时忽略可选断词符。原字符仍用于删除检查，
@@ -444,6 +458,13 @@ def bind_inline_glyphs(source, units):
                                if any(c['text'].strip() for c in anchor['chars']) else
                                f"第{anchor['page']}页行内固定片段缺少可核验字形，请核对相邻公式或引文边界")
                     raise LocatedError(message, [location], 'source-glyph')
+                if unit['anchors'][index].get('citation_fragments'):
+                    # 引文仍用嵌入字体逐字绘制。Type 1 单字资源的 /Widths 若为零，
+                    # 阅读器会在每对字母间虚构空格；沿用源字符的实际进宽供检索。
+                    widths = {tuple(c['origin']): c['rect'][2] - c['rect'][0] for c in anchor['chars']}
+                    for g in glyphs:
+                        if not g.get('truetype') and 'source_code' not in g:
+                            g['reading_width'] = round(widths[tuple(g['origin'])] * 1000 / g['size'], 4)
                 if any('accent_overlay' in char for char in anchor['chars']):
                     _bind_accent_words(anchor['chars'], glyphs)
                 for g in glyphs:
@@ -543,6 +564,9 @@ def wrap_citation_anchors(unit, tokens):
     # 每片保有原字形、原基线和对应的点击区域。
     physical = {}
     for index, anchor in enumerate(unit['anchors']):
+        if anchor.get('citation_fragments'):
+            physical['{v'+str(index)+'}'] = surname_tokens(anchor, anchors)
+            continue
         fragments = anchor.get('url_fragments')
         if not fragments:
             continue
@@ -557,6 +581,8 @@ def wrap_citation_anchors(unit, tokens):
     width = min(f['rect'][2]-f['rect'][0] for f in unit['frames'])
     replacements = {}
     for i, anchor in enumerate(anchors.copy()):
+        if anchor.get('citation_fragments') or anchor.get('surname_pieces'):
+            continue
         citation = ';' in anchor['text'] and (i in citation_parts or CITATION.fullmatch(anchor['text']))
         url = anchor.get('source_url') or re.match(r'\(?https?://', anchor['text']) or (
                                        '&' in anchor['text'] and
@@ -679,7 +705,7 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                 indent = frame['indent'] if frame['indent'] > 4*size else min(frame['indent'], 2*current)
                 x = rect.x0 + (indent if row == 0 and fi == 0
                                else frame.get('hanging_indent', 0))
-                line_items = []
+                line_items, horizontal_bounds = [], []
                 while cursor < len(portion):
                     token = portion[cursor]
                     match = re.fullmatch(r'\{v(\d+)\}', token)
@@ -698,19 +724,24 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                             x = ink.x0-.25
                             baseline = anchor['body_baseline']
                         width = ink.width + .5
+                        left, right = 0, width
                         top, bottom = anchor['body_baseline']-ink.y0, anchor['body_baseline']-ink.y1
                     else:
                         width = face.text_length(token, fontsize=current)
-                        _, bottom, _, top = line_ink(face, token, current) if token.strip() else (0,0,0,0)
+                        left, bottom, right, top = line_ink(face, token, current) if token.strip() else (0,0,0,0)
+                        # 进宽决定下一词元原点；j 的左钩或 f 的右端可伸出进宽。
+                        # 同时容纳进宽与墨迹，只在触及段落边或障碍时移动原点。
+                        left, right = min(0, left), max(width, right)
+                        x = max(x, rect.x0 - left)
                     # 同行逐个跳过固定公式墨迹，整行被占用时改到下一行。
                     # 文字、行内锚点都适用；不覆盖、移动或删减固定公式。
                     while True:
                         hit = [b for b in obstacles if b.intersects(
-                            fitz.Rect(x, baseline-top, x+width, baseline-bottom))]
+                            fitz.Rect(x+left, baseline-top, x+right, baseline-bottom))]
                         if not hit:
                             break
-                        x = max(b.x1 for b in hit) + .001
-                    if x+width > rect.x1+.001 or baseline-bottom > rect.y1+.001:
+                        x = max(b.x1 for b in hit) - left + .001
+                    if x+right > rect.x1+.001 or baseline-bottom > rect.y1+.001:
                         break
                     if baseline-top < rect.y0-.001:
                         delta = rect.y0+top-baseline
@@ -733,6 +764,7 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                         item['inline_anchor'] = anchor
                         item['shift'] = [x-ink.x0+.25, baseline-anchor['body_baseline']]
                     line_items.append(item)
+                    horizontal_bounds.append((x+left, x+right))
                     x += width
                     cursor += 1
                 # 避头尾规则只挪动最后词元，不注入空格或丢弃标点。
@@ -740,6 +772,7 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                         portion[cursor][0] in NO_LINE_START or line_items[-1]['target'][-1] in NO_LINE_END):
                     cursor -= 1
                     line_items.pop()
+                    horizontal_bounds.pop()
                 if not line_items:
                     baseline += leading
                     row += 1
@@ -758,7 +791,8 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                             p['shift'][1] += delta
                 # 上下标导致基线下移后重新检查；整行重新排，不能留下一条
                 # 调整前安全、调整后撞入公式的文字。词元游标回退保证不丢字。
-                if any(fitz.Rect(p['rect']).intersects(b) for p in line_items for b in obstacles):
+                if any(fitz.Rect(left, p['rect'][1], right, p['rect'][3]).intersects(b)
+                       for p, (left, right) in zip(line_items, horizontal_bounds) for b in obstacles):
                     cursor = line_start
                     baseline += leading
                     row += 1
@@ -776,7 +810,7 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
                 limit = cursor
             del remaining[:limit]
         if not remaining:
-            return merge_text_runs(placed)
+            return merge_text_runs(physical_placements(placed))
     pages = sorted({frame['page'] for frame in unit['frames']})
     page_label = f"第{pages[0]}页" if len(pages) == 1 else f"第{pages[0]}–{pages[-1]}页"
     # 失败时 remaining 可能仍包含整框内容，不能将其长度报告为实际溢出量。
@@ -922,7 +956,14 @@ def merge_text_runs(placements):
     return result
 
 
-def source_text(parts, *, join_wrapped_identifiers=False):
+def witnessed_identifiers(blocks):
+    """收集同文单个原排文字片段内的完整缩写，保留区分连字符的拼写证据。"""
+    word = re.compile(r'(?<![\w‐‑−-])[A-Z][A-Z0-9][A-Za-z0-9]*(?:[-‐‑][A-Za-z0-9]+)*(?![\w‐‑−-])')
+    return {token.replace('‐', '-').replace('‑', '-') for block in blocks
+            for part in block['parts'] for token in word.findall(part['text'])}
+
+
+def source_text(parts, *, join_wrapped_identifiers=False, observed_identifiers=frozenset()):
     """从保留源字符/坐标的片段生成语义文本，复原合字与可选断词。
 
     U+00AD 仅在普通正文中作为排印控制移除，原始 parts 不变，供逐字
@@ -934,7 +975,7 @@ def source_text(parts, *, join_wrapped_identifiers=False):
     for part in parts:
         value = '{v'+str(anchor_index)+'}' if part['fixed'] else part['text']
         anchor_index += int(part['fixed'])
-        fragments = part.get('url_fragments', [part])
+        fragments = physical_fragments(part)
         if previous:
             same_line = (part['page'] == previous['page'] and
                          abs(fragments[0]['baseline']-previous['baseline']) < .2*part['size'])
@@ -944,17 +985,33 @@ def source_text(parts, *, join_wrapped_identifiers=False):
                          and bool(re.match(r'[A-Za-z]', value)))
             # 括号可核对字段边界，例如 (GPP_DT_VUT_ / REF)。仅将同一段内
             # 左沿对齐、相邻两行的字段拼回，不改变原字形、字框或删除范围。
-            identifier_join = (
-                join_wrapped_identifiers and not same_line and not previous['fixed'] and not part['fixed']
+            consecutive = (
+                not same_line and not previous['fixed'] and not part['fixed']
                 and part['page'] == previous['page'] and 'source_block' in part
                 and part['source_block'] == previous.get('source_block')
                 and abs(part['size'] - previous['size']) < .1
-                and abs(part['rect'][0] - previous['rect'][0]) < .5 * part['size']
                 and .8 * part['size'] <= part['baseline'] - previous['baseline'] <= 1.8 * part['size']
+            )
+            identifier_join = (
+                join_wrapped_identifiers and consecutive
+                and abs(part['rect'][0] - previous['rect'][0]) < .5 * part['size']
                 and re.search(r'\([A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*){2,}_$', previous['text'].rstrip())
                 and re.match(r'[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)*\)', value)
             )
-            if identifier_join:
+            # 出版者可能用印刷短横拆开 ND- / VImax。仅当新一物理行回到左边、
+            # 同文另有完整拼写且没有带连字符的相反证据时，才从入模文本消去短横。
+            dash_join = False
+            if (observed_identifiers and consecutive and previous['text'].rstrip().endswith('-')
+                    and part['rect'][0] <= previous['rect'][0] + .5 * part['size']):
+                left = re.search(r'(?<![\w‐‑−-])([A-Z][A-Z0-9]+)-$', previous['text'].rstrip())
+                right = re.match(r'([A-Z][A-Za-z0-9]*)(?![\w‐‑−-])', value.lstrip())
+                if left and right:
+                    dash_join = (left[1]+right[1] in observed_identifiers
+                                 and left[1]+'-'+right[1] not in observed_identifiers)
+            if dash_join:
+                result = result.rstrip().removesuffix('-')
+                value = value.lstrip()
+            elif identifier_join:
                 result = result.rstrip()
             elif (not same_line or gap > .15*part['size']) and not soft_join:
                 result += ' '
@@ -983,6 +1040,7 @@ def merge_inline_parts(parts, *, join_urls=False):
         # 原生公式已有可核证的字形和笔画边界，相邻锚点不能改变它的归属。
         if (last and last['fixed'] and part['fixed'] and not last.get('strokes') and not part.get('strokes')
                 and not last.get('url_fragments') and not part.get('url_fragments')
+                and not last.get('source_url') and not part.get('source_url')
                 and last['page'] == part['page'] and
                 (-max(part['size'],last['size']) < part['rect'][0]-last['rect'][2] < max(part['size'],last['size'])
                  # 上下标共享横向起点，较长上标后出现的下标仍属于同一
@@ -1025,6 +1083,36 @@ def _insert_uri_link(page, link):
     document.xref_set_key(page.xref, 'Annots', annots.strip()[:-1] + f' {xref} 0 R]')
 
 
+def _source_link_xref(page, link):
+    """部分命名目标使 MuPDF 返回零编号；这时用原页唯一批注矩形定位。"""
+    if link.get('xref'):
+        return link['xref']
+    candidates = []
+    for xref, kind, _ in page.annot_xrefs():
+        if kind != fitz.PDF_ANNOT_LINK:
+            continue
+        value = page.parent.xref_get_key(xref, 'Rect')
+        if value[0] != 'array':
+            continue
+        coords = [float(v) for v in value[1].strip('[]').split()]
+        box = fitz.Rect(coords).normalize() * page.transformation_matrix
+        if max(abs(a-b) for a,b in zip(box, link['from'])) < .002:
+            candidates.append(xref)
+    if len(candidates) != 1:
+        raise ValueError(f'第{page.number+1}页链接原注释无法唯一定位')
+    return candidates[0]
+
+
+def source_link_uri(page, link, xref=None):
+    """按源 PDF 动作区分无协议 URI 和同名文件的 Launch 动作。"""
+    xref = xref or _source_link_xref(page, link)
+    if page.parent.xref_get_key(xref, 'A/S') == ('name', '/URI'):
+        kind, uri = page.parent.xref_get_key(xref, 'A/URI')
+        if kind == 'string':
+            return uri
+    return link.get('uri') if link['kind'] == fitz.LINK_URI else None
+
+
 def relocate_links(document, original, placements):
     """引文移动时同步其点击区域，目标 URI/页号保持不变；未移动区域保持原样。"""
     expected = {i: list(p.get_links()) for i,p in enumerate(original,1)}
@@ -1032,11 +1120,15 @@ def relocate_links(document, original, placements):
     for source_page, source in enumerate(original, 1):
         for link in source.get_links():
             rect = fitz.Rect(link['from'])
-            matches = [p for p in moving if p['inline_anchor']['page'] == source_page and
-                       rect.intersects(fitz.Rect(p['inline_anchor']['ink'])) and
-                       ('source_link_rect' not in p['inline_anchor'] or
-                        (p['inline_anchor']['source_url'] == link.get('uri') and
-                         p['inline_anchor']['source_link_rect'] == list(rect)))]
+            touching = [p for p in moving if p['inline_anchor']['page'] == source_page and
+                        rect.intersects(fitz.Rect(p['inline_anchor']['ink']))]
+            if not touching:
+                continue
+            xref = _source_link_xref(source, link)
+            uri = source_link_uri(source, link, xref)
+            matches = [p for p in touching if 'source_link_rect' not in p['inline_anchor'] or
+                       (p['inline_anchor']['source_url'] == uri and
+                        p['inline_anchor']['source_link_rect'] == list(rect))]
             if not matches:
                 continue
             moved_links = []
@@ -1046,7 +1138,7 @@ def relocate_links(document, original, placements):
                     ink = fitz.Rect(glyph['rect'])
                     # 上一行 g、p 等字形的下伸部分可能擦到下一行网址框。
                     # 网址按源字形中心确认归属，含引用和链接的混合锚点也适用。
-                    if link.get('uri', '').startswith(('http://', 'https://')):
+                    if uri and (uri.startswith(('http://', 'https://')) or SCHEMELESS_HOST.match(uri)):
                         covered = (ink.tl+ink.br)*.5 in rect
                     else:
                         covered = rect.intersects(ink)
@@ -1060,32 +1152,14 @@ def relocate_links(document, original, placements):
                 moved_links.append((item['page'], changed))
             if not moved_links:
                 continue
-            deletion = link
-            if not link.get('xref'):
-                # 部分命名目标使MuPDF返回xref=0；delete_link此时静默无效，
-                # 会留下旧点击区域。源对象不重编号，从原注释的唯一矩形
-                # 找回真实编号；不凭顺序猜测，也不删除同页其他链接。
-                candidates = []
-                for xref, kind, _ in source.annot_xrefs():
-                    if kind != fitz.PDF_ANNOT_LINK:
-                        continue
-                    value = original.xref_get_key(xref, 'Rect')
-                    if value[0] != 'array':
-                        continue
-                    coords = [float(v) for v in value[1].strip('[]').split()]
-                    box_source = fitz.Rect(coords).normalize() * source.transformation_matrix
-                    if max(abs(a-b) for a,b in zip(box_source, rect)) < .002:
-                        candidates.append(xref)
-                if len(candidates) != 1:
-                    raise ValueError(f'第{source_page}页链接原注释无法唯一定位')
-                deletion = {**link, 'xref': candidates[0]}
+            deletion = {**link, 'xref': xref}
             document[source_page-1].delete_link(deletion)
             expected[source_page].remove(link)
             # 一条长网址换行后各段仍指向同一原始目标；删除旧点击区一次，
             # 按实际字形组建立多个新区域，不把整条链接留在旧英文位置。
             for target_page, changed in moved_links:
-                if changed['kind'] == fitz.LINK_URI:
-                    _insert_uri_link(document[target_page-1], changed)
+                if uri is not None:
+                    _insert_uri_link(document[target_page-1], {**changed, 'uri': uri})
                 else:
                     document[target_page-1].insert_link(changed)
                 expected[target_page].append(changed)

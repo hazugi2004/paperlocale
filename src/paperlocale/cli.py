@@ -495,6 +495,42 @@ def _provider_from_args(args: argparse.Namespace):
     )
 
 
+def _enter_legacy_environment(args: argparse.Namespace) -> None:
+    """整篇模式用主环境。旧任务连同翻译、QA 和修复在同版本兼容环境中继续。"""
+    root = getattr(args, "run_dir", None)
+    if root is None or args.command in {"status", "repair-inspect", "resume-waiting"}:
+        return
+    mode = getattr(args, "layout_mode", None)
+    if mode is None:
+        if not (root.expanduser() / "run_manifest.json").is_file():
+            return
+        # 引入 layout_mode 之前创建的清单均为旧模式。
+        mode = load_manifest(root.expanduser()).get("layout_mode", "legacy")
+    if mode != "legacy":
+        return
+
+    from importlib.metadata import version
+    if version("PyMuPDF") == "1.25.2":
+        return  # 已在旧排版环境，无需再次移交进程。
+    from .workflow import _layout_python, _resolve_pdf2zh
+    import subprocess
+    interpreter = Path(sys.prefix) / "legacy-layout" / (
+        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    )
+    if not interpreter.is_file():
+        # 手动安装可以通过明确指定的旧引擎或 PATH 定位独立环境。
+        interpreter = _layout_python(_resolve_pdf2zh(getattr(args, "pdf2zh_bin", None)))
+    versions = subprocess.run(
+        [str(interpreter), "-I", "-c", "from importlib.metadata import version; "
+         "print(version('paperlocale'), version('PyMuPDF'))"],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    if versions.returncode or versions.stdout.split() != [__version__, "1.25.2"]:
+        raise RuntimeError(f"旧模式需要在独立环境安装 paperlocale[legacy-layout]=={__version__}：{interpreter}")
+    # 保留 PID、流、取消信号及原参数，包括用户明确指定的 --pdf2zh-bin。
+    os.execv(str(interpreter), [str(interpreter), "-I", "-m", "paperlocale", *sys.argv[1:]])
+
+
 def main() -> int:
     args = build_parser().parse_args()
     if args.command == "run" and args.run_dir is None:
@@ -502,6 +538,7 @@ def main() -> int:
         args.run_dir = run_directory(args.source_pdf, args.workspace_dir)
     from .recovery import print_error, run_waiting
     try:
+        _enter_legacy_environment(args)
         if args.command == "run":
             interactive = args.interactive_errors
             if interactive is None:

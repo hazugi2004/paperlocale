@@ -759,3 +759,32 @@ wet bulb globe temperature	湿球黑球温度	false	亦见湿球黑球温度指�
 compound hot-dry condition	复合干热状况	true	用于描述条件或状态，保留与独立事件的区分。
 vapor pressure deficit at the leaf surface	叶面水汽压亏缺	false	依原文定义区分叶气水汽压差、近地层 VPD 及叶面边界层。
 soil water content	土壤含水量	false	核对体积或质量基准、单位和深度。同一数据量可按论文术语称土壤湿度。
+hotter drought	高温加剧的干旱	false	强调干旱期间的高温及其生态影响；文中对应热浪与降水偏少相遇。若研究未规定统一阈值，译文不补入阈值。
+linear mixed-effects model	线性混合效应模型	false	保留固定效应与随机效应的设定。本文以气候水分平衡为固定效应，并为土地覆盖和年份设置交叉的随机斜率。
+dynamic global vegetation model	全球动态植被模型	false	也称动态全球植被模型。保留具体模式名称、缩写和版本；本文为 LPX-Bern v1.4。
+plant functional type	植物功能型	false	保留 PFT 或 PFTs，也可译为植物功能类型。此类模型按生理或生态特征分组；具体组数与分类依据按原文。
+LPX-Bern	LPX-Bern	false	保留该植被模型名称的拼写、连字符及原文版本号。本文使用 v1.4，模型建立在 Lund–Potsdam–Jena (LPJ) 模型基础上。
+compound warm-dry event	复合暖干事件	false	本文按季节的温度和降水异常识别暖干条件。保留 warm 和 hot 的强度差异，出现 CWD 时保留缩写。
+compound cold-dry event	复合冷干事件	false	与文中复合暖干事件相对应，描述低温和少雨同时出现的情形，出现 CCD 时保留缩写。
+Variable Infiltration Capacity model	可变下渗能力模型	false	保留 VIC。本文将其列作全球陆面数据同化系统使用的陆面模型之一；文献中亦称“可变下渗容量模型”。
+EC-Earth climate model	EC-Earth 气候模式	false	保留模式专名 EC-Earth、原文连字符和版本号，如 EC-Earth (v2.3)。
+pasture	牧草地	false	指 CORINE 等土地覆盖分类的草地利用类型时用“牧草地”。描述经营场所或放牧行为时按句意翻译。
+likelihood multiplication factor	发生概率倍增因子	false	保留 LMF。本文总因子为未来期低土壤湿度与高气温的联合发生概率除以历史期相应概率，见式（4）。LMF=1 表示概率相同，其他论文按其定义解释。
+Earth system model	地球系统模式	false	保留 ESM 或 ESMs。本文指 CMIP6 的17个地球系统模式，CMIP6 是模式比较计划。
+multivariate anomaly detection	多变量异常检测	false	指联合分析多个变量以辨识偏离常态的样本。原文分别识别水文气象变量和生物圈变量的异常。
+kernel density estimation	核密度估计	true	保留 KDE。本文在主成分降维后的空间中用它计算异常评分，评分方向按原文定义。
+interannual legacy effect	年际遗留效应	false	指前一年干热胁迫对后一年植被状态或响应的持续影响。可按语境译为跨年遗留效应，保留因果表述的证据强度。
+temporally compound event	时间复合事件	false	多个事件先后发生，前次事件的影响可延续到后次事件。与已有 temporally compounding event 共用译名。
+random forest model	随机森林模型	false	保留 RF。正文若使用随机森林回归须保留回归任务；原文括注缩写的位置可以保留。
+remarkable effect	明显影响	false	用于描述影响程度。原句没有报告统计检验时可译为“明显影响”；若原文明示统计显著性，按所述检验及结果表达。
+standardized compound dry-hot index	标准化复合干热指数	true	保留 SCDHI。本文使用3个月尺度 SPEI 和月尺度 STI 构建逐像元指标，实际构建方式以各论文的方法为准。
+standardized temperature index	标准化温度指数	false	保留 STI。本文用月气温计算热端指数，与同文 SPEI 的时间尺度分别记录。其他文献也可能采用“标准化气温指数”。
+two-layer bucket model	双层水桶模型	false	用上下两层蓄水单元近似土壤水分收支；也可译为双层桶式模型。保留各层容量和所用层次。
+water availability index	水分可利用性指数	false	保留 WAI 与计算方法。本文用双层水桶模型估算，并将下层蓄水量除以下层容量；其他同名指数须按各自定义解释。
+anomaly score	异常得分	false	本文对水文气象异常序列做核密度估计，再用异常得分筛选极端事件。得分的计算方法和阈值以各文为准。
+spatiotemporal autocorrelation	时空自相关	false	图 4 用森林干扰斑块的平均时空自相关表征干扰的聚集程度。
+near-infrared reflectance of vegetation	植被近红外反射率	false	保留 NIRv。本文用它作为森林冠层结构响应的遥感指标，并与表征光合生理活动的荧光产品分开解释。
+snow cover duration	积雪持续时间	false	研究用积雪持续时间与生长季气象条件解释高山植被年最大 NDVI 的年际变化。记录单位时按原文保留。
+compound soil and atmospheric drought	土壤与大气复合干旱	false	保留 CSAD。本文用低土壤含水量和高水汽压亏缺识别事件，两项条件分别描述土壤和大气干旱。
+Shapley additive explanations	沙普利加性解释	false	保留 SHAP。作者用 TreeExplainer 分解树模型预测中各变量的贡献，解释时保留预测值与因果效应的区别。
+extreme gradient boosting	极端梯度提升	false	本文简称 XGB，用来拟合日间净生态系统生产力与林地表面呼吸；TreeExplainer 与 SHAP 用来解释已拟合模型。应保留原文缩写 XGB。

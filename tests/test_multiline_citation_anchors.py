@@ -8,7 +8,7 @@ import unittest
 import pymupdf as fitz
 
 from paperlocale.source_layout import extract_layout, units_from_plan, load_plan, save_json
-from paperlocale.paragraph_layout import bind_inline_glyphs, fit_paragraph, wrap_citation_anchors
+from paperlocale.paragraph_layout import bind_inline_glyphs, fit_paragraph, wrap_citation_anchors, write_inline
 
 
 class MultilineCitationTests(unittest.TestCase):
@@ -115,7 +115,7 @@ class MultilineCitationTests(unittest.TestCase):
         loaded, _ = load_plan(source, path, paragraph=True)
         self.assertEqual(loaded, old)
         current = extract_layout(source, paragraph=True)
-        self.assertEqual(current['citation_revision'], 3)
+        self.assertEqual(current['citation_revision'], 4)
         self.assertEqual(self._fixed_text(current), '(Bezak and Mikoš, 2020)')
 
     def test_explanation_after_citation_remains_translatable(self):
@@ -131,6 +131,61 @@ class MultilineCitationTests(unittest.TestCase):
         save_json(path, before)
         self.assertIn('from the soil surface', self._fixed_text(before))
         self.assertEqual(load_plan(source, path, paragraph=True)[0], before)
+
+    def test_witnessed_surname_replays_both_native_halves_without_the_print_break(self):
+        source, plan = self._extract([
+            (40, 100, 'The study used this approach (Lundberg and Lee, 2017; Lund-'),
+            (40, 112, 'berg et al., 2020) to compare the observations.'),
+            (40, 370, 'References'),
+            (40, 395, 'Lundberg, S. M. and Lee, S. I.: Methods, 2017.'),
+            (40, 410, 'Lundberg, S. M., Erion, G. and Chen, H.: Methods, 2020.')])
+        current = units_from_plan(plan, paragraph=True)[0]
+        joined, = current['anchors']
+        self.assertEqual(joined['text'], '(Lundberg and Lee, 2017; Lundberg et al., 2020)')
+        self._verify_source_characters(source, plan)
+        bind_inline_glyphs(source, [current])
+        target = '本文采用该方法{v0}比较观测结果。'
+        placed = fit_paragraph(current, target, fitz.Font('china-s'), None, None)
+        native = [p for p in placed if 'inline_anchor' in p]
+        original = [g for a in joined['citation_fragments'] for g in a['glyphs']]
+        self.assertEqual([g for p in native for g in p['inline_anchor']['glyphs']],
+                         [g for g in original if g['text'] != '-'])
+        head, tail = [p for p in native if p['inline_anchor']['text'] in ('Lund', 'berg')]
+        hyphen, = [g for g in original if g['text'] == '-']
+        next_origin = tail['inline_anchor']['glyphs'][0]['origin']
+        for i in (0, 1):
+            self.assertAlmostEqual(hyphen['origin'][i] + head['shift'][i],
+                                   next_origin[i] + tail['shift'][i])
+        with fitz.open(source) as doc:
+            page = doc[0]
+            frame = current['frames'][0]['rect']
+            page.add_redact_annot(frame)
+            page.apply_redactions()
+            font_refs = {}
+            for item in native:
+                write_inline(page, item, font_refs)
+            with fitz.open(stream=doc.tobytes(), filetype='pdf') as saved:
+                self.assertEqual(len(saved[0].search_for('Lundberg', clip=frame)), 2)
+                self.assertFalse(saved[0].search_for('Lund-berg', clip=frame))
+        old = extract_layout(source, paragraph=True, extended_citations=3)
+        path = source.parent / 'before.json'
+        save_json(path, old)
+        reloaded, old_units = load_plan(source, path, paragraph=True)
+        self.assertEqual(old, reloaded)
+        self.assertEqual([a['text'] for a in old_units[0]['anchors']],
+                         ['(Lundberg and Lee, 2017; Lund-', 'berg et al., 2020)'])
+
+    def test_wrapped_citation_keeps_unconfirmed_or_conflicting_hyphen(self):
+        for references in ('Smith-Jones, A.: Methods, 2020.',
+                           'Lund-berg, S. M. and Lundberg, S. I.: Methods, 2020.'):
+            with self.subTest(references=references):
+                source, plan = self._extract([
+                    (40, 100, 'The study used this approach (Lundberg and Lee, 2017; Lund-'),
+                    (40, 112, 'berg et al., 2020) to compare the observations.'),
+                    (40, 370, 'References'), (40, 395, references)])
+                anchors = units_from_plan(plan, paragraph=True)[0]['anchors']
+                self.assertFalse(any(a.get('citation_fragments') for a in anchors))
+                self.assertTrue(any(a['text'].endswith('Lund-') for a in anchors))
 
     def test_standalone_wrapped_citation_has_no_translation_unit(self):
         source, plan = self._extract([

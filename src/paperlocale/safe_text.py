@@ -13,6 +13,39 @@ def page_pixels(page):
     return Image.frombytes('RGB', (pixmap.width, pixmap.height), pixmap.samples)
 
 
+def _separate_panel_title_ink(page, box, captions):
+    """用原显示列表判断紧邻图框上沿的抗锯齿像素是否仅来自待译子图标题。"""
+    titles = [block for block in captions if block['kind'] == 'caption'
+              and 0 <= box.y0 - block['rect'][3] < .5
+              and min(box.x1, block['rect'][2]) > max(box.x0, block['rect'][0])]
+    if not titles:
+        return box
+    # 原点与字符共同标识源字形；同一个绘制操作含有其他文字时整项保留。
+    origins = {(ord(char['text']), tuple(char['origin'])) for block in titles
+               for part in block.get('parts', ()) for char in part.get('chars', ())
+               if len(char['text']) == 1}
+    if not origins:
+        return box
+    paints = page.get_bboxlog()
+    spans = {}
+    for span in page.get_texttrace():
+        spans.setdefault(span['seqno'], set()).update(
+            (char[0], tuple(char[2])) for char in span['chars'])
+    title_ink = {seq for seq, chars in spans.items() if chars and chars <= origins
+                 and paints[seq][0] in {'fill-text', 'stroke-text'}
+                 and fitz.Rect(paints[seq][1]).intersects(box)}
+    if not title_ink:
+        return box
+    edge = max(paints[seq][1][3] for seq in title_ink)
+    strip = fitz.Rect(box.x0, box.y0, box.x1, edge)
+    # 拟调整的整条边带如有任意其他绘制（包括图线、图片或另一段文字），
+    # 原检测框整体保留。整页与剩余图框仍按相同分辨率、零色差检查。
+    if edge >= box.y1 or any(i not in title_ink and fitz.Rect(bounds).intersects(strip)
+                             for i, (_, bounds) in enumerate(paints)):
+        return box
+    return fitz.Rect(box.x0, edge, box.x1, box.y1)
+
+
 def separate_caption_edges(source, protected, blocks, *, journal_family=None):
     """收紧误罩住图注或续表标记的检测框，不更改源对象或持久版面计划。
 
@@ -27,10 +60,14 @@ def separate_caption_edges(source, protected, blocks, *, journal_family=None):
             if kind not in {'figure', 'table'}:
                 result.append(region)
                 continue
+            page_blocks = [b for b in blocks if b['page'] == region['page']]
+            if kind == 'figure':
+                actual = _separate_panel_title_ink(document[region['page'] - 1], box, page_blocks)
+                if actual != box:
+                    region = {**region, 'rect': list(actual), 'caption_edge_original_rect': list(box)}
+                    box = actual
             captions, continuations, box_leadins = [], [], []
-            for block in blocks:
-                if block['page'] != region['page']:
-                    continue
+            for block in page_blocks:
                 label = fitz.Rect(block['rect'])
                 if not box.intersects(label):
                     continue
@@ -76,7 +113,7 @@ def separate_caption_edges(source, protected, blocks, *, journal_family=None):
                     bottom = box.y1
             if top < bottom and (top, bottom) != (box.y0, box.y1):
                 region = {**region, 'rect': [box.x0, top, box.x1, bottom],
-                          'caption_edge_original_rect': list(box)}
+                          'caption_edge_original_rect': region.get('caption_edge_original_rect', list(box))}
             result.append(region)
     return result
 
@@ -445,9 +482,7 @@ def prepare_source_layer(source, editable, protected, erase_regions):
                 continue
             for part in (p for p in erase_regions if p['page'] == number):
                 page.add_redact_annot(fitz.Rect(part['rect']), fill=False, cross_out=False)
-            # 高密度地图可能超过 MuPDF 的图片资源重命名上限。统一入口仅在
-            # 已证明没有 Form 的超限页改用等价文字过滤，其余页沿用原删除。
-            # 删除后逐字符核验和最终原图/字形像素检查继续完整执行。
+            # 文字清除同时处理密集图片与嵌套插图，随后按源位置核验每个固定字符。
             apply_text_redactions(page)
             verify_text_erased(page, edits, [p for p in protected if p['page'] == number])
             restore_default_color_spaces(page, original[number - 1])

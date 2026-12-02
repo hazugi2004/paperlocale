@@ -59,7 +59,7 @@ paperlocale provider-eval \
 
 ## 安装
 
-需要 Python 3.10–3.13。完整 PDF 流程还需要 Poppler 的 `pdftoppm`：macOS 可执行 `brew install poppler`，Ubuntu 可执行 `sudo apt-get install poppler-utils`。
+整篇翻译采用 Python 3.11–3.13、BabelDOC 0.8.1 和 PyMuPDF 1.28.2。PDF 检查还需要 Poppler 的 `pdftoppm`：macOS 可执行 `brew install poppler`，Ubuntu 可执行 `sudo apt-get install poppler-utils`。
 PaperLocale 稳定版本通过带数字 attestation 的 Trusted Publishing 发布到 PyPI；
 维护者发布流程与公开核验证据见 [PyPI 发布手册](docs/PYPI_PUBLISHING.zh-CN.md)。
 PaperLocale 0.4.2 增加下文所述的 `--unattended` 与可审计修复命令；运行
@@ -72,16 +72,15 @@ v0.4.0 网页桥接的操作与额度边界见
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.10"
+python -m pip install "paperlocale[layout]==0.8.16"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
-当前验证兼容 `pdf2zh-next 2.9.0`。版面依赖较多，所以被放在可选的 `layout` 依赖组中。
+当前源码的 `layout` 依赖组用于整篇翻译。旧模式的安装方法见下方兼容环境说明。
 
-0.8.10 改进含行内公式的翻译及保护区渲染，译文舍去原 PDF 的荧光标注等阅读批注。macOS 已支持在钥匙串保存 OpenAI 官方 API 密钥，并在「进程」内展示可读的翻译进度。
-新翻译默认使用内置大气科学术语库 2.0.0，macOS 下载包附带同版本 CLI 和安装脚本。
-参见[发布说明](docs/releases/v0.8.10.md)和[macOS 安装步骤](macos/README.md)。
+PaperLocale 0.8.16 可核对中文译文将十年跨度换算为年数的结果，识别括号内跨行的并列编号，并按原文的字体与行距恢复断开的植物学名。引文中的作者姓氏跨行时，程序依据同文完整拼写还原姓氏，保留原姓中的连字符。行内分式、上下标、网址点击区域和地图图层的位置保留也已改进。macOS 安装器为整篇保版安装 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。旧任务在独立环境中使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新翻译使用大气科学术语库 2.1.4。[发行说明](docs/releases/v0.8.16.md) · [macOS 安装步骤](macos/README.md)
+
 从当前源码安装时，使用 `python -m pip install ".[layout]"`。
 
 ## 开始翻译
@@ -126,7 +125,14 @@ paperlocale run paper.pdf --run-dir runs/paper-openai \
 
 ## 旧引擎工作流
 
-以下教程适用于 `--layout-mode legacy`；既有断点自动沿用原引擎。
+以下教程适用于 `--layout-mode legacy`。既有断点自动沿用原引擎。macOS 安装脚本会创建兼容环境，内含 pdf2zh-next 2.9.0、BabelDOC 0.6.2 和 PyMuPDF 1.25.2。源码安装时，先在虚拟环境安装 `.[layout]`，激活该环境后运行以下命令。
+
+```bash
+python -m venv "$VIRTUAL_ENV/legacy-layout"
+"$VIRTUAL_ENV/legacy-layout/bin/python" -m pip install ".[legacy-layout]"
+```
+
+主 CLI 会将旧任务连同 QA 和 PDF 修复移交给该环境。若断点使用其他引擎，可通过 `--pdf2zh-bin` 明确指定。手动安装且没有上述子环境时，应在该引擎所在环境安装同一版本的 `paperlocale[legacy-layout]`。单独安装旧模式时也可使用 Python 3.10。
 
 
 如果希望输入一条命令后直接得到整篇候选 PDF，使用 `--unattended`。
@@ -423,14 +429,14 @@ python -m unittest discover -s tests -v
 上游版面引擎升级后，用自有合成 PDF 跑完整闭环：
 
 ```bash
-python -m pip install -e ".[layout,test]"
+python -m pip install -e ".[legacy-layout,test]"
 python scripts/layout_smoke.py \
   --output tmp/layout-smoke-001 \
   --demo-gif tmp/layout-smoke-001.gif
 ```
 
 脚本不会自动执行 `accept`。机器检查通过后仍应打开它打印的逐页对照图。
-每周兼容性工作流会安装依赖范围内最新的 `pdf2zh-next`，重复运行这条真实 CLI 闭环；这是对上游接口假设的持续验证，不代表上游已经作出稳定性承诺。
+每周兼容性工作流使用固定的旧引擎及当前可解析的传递依赖，重复运行真实 CLI 闭环。这是对上游接口假设的持续验证，不代表上游已经作出稳定性承诺。
 
 ## 参与贡献
 

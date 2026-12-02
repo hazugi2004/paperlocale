@@ -124,7 +124,7 @@ class ClassificationBoundaryTests(unittest.TestCase):
                 doc.save(source)
             old = extract_layout(source,paragraph=True,reading_structure=4)
             current = extract_layout(source,paragraph=True)
-            self.assertEqual(current['reading_structure_revision'],5)
+            self.assertEqual(current['reading_structure_revision'],6)
             for prefix in ('Droughts and heatwaves','KEYWORDS','drought, heatwave'):
                 self.assertEqual(next(b['kind'] for b in old['blocks'] if b['text'].startswith(prefix)),'preserve')
                 self.assertEqual(next(b['kind'] for b in current['blocks'] if b['text'].startswith(prefix)),'body')

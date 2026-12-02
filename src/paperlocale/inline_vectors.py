@@ -1,6 +1,6 @@
 """按唯一原生 PDF 操作核验、删除和重放行内公式的实线。
 
-支持页面内容流中的水平 m/l/S 路径、灰度或 RGB 描边和轴对齐等比变换。
+支持页面内容流中的水平 m/l/S 路径和用 re/f 表示的短分数线。
 带裁切、自定义图形状态或可选显示内容的路径不支持移动；只接受逐字段
 核验的中性 ExtGState 与仅含元数据的 PlacedPDF。重放在页面内容末尾，
 后续像素与固定墨迹检查仍须通过。
@@ -62,6 +62,27 @@ def _extgstate(page, name):
     return {'name': str(name), 'fields': fields}
 
 
+def _fill_state(page, name):
+    """实心分数线可来自印刷用图形状态；必须逐字段核实且重放同一资源。"""
+    standard = _extgstate(page, name)
+    if standard:
+        return standard if standard['fields']['OP'] == ['bool', 'false'] else None
+    ref = _resource_xref(page, 'ExtGState', name)
+    if ref is None:
+        return None
+    required = {'Type': ('name', '/ExtGState'), 'OP': ('bool', 'false'), 'op': ('bool', 'false'),
+                'UCR2': ('name', '/Default'), 'BG2': ('name', '/Default'),
+                'OPM': ('int', '0'), 'SA': ('bool', 'false')}
+    if set(page.parent.xref_get_keys(ref)) != set(required) | {'SM'}:
+        return None
+    values = {k: page.parent.xref_get_key(ref, k) for k in required}
+    smooth = page.parent.xref_get_key(ref, 'SM')
+    if values != required or smooth[0] not in ('float', 'int') or not 0 <= float(smooth[1]) <= 1:
+        return None
+    return {'name': name, 'fields': {**{k: list(v) for k, v in values.items()},
+                                     'SM': ['number', str(_float32(smooth[1]))]}}
+
+
 def _metadata_mark(page, args):
     # 只承认实际资源字典中的Metadata-only PlacedPDF包装。Metadata是非绘制
     # 的制作工具/时间记录，不复制新资源；OC、ActualText、MCID等分组仍拒绝。
@@ -99,6 +120,11 @@ def _drawing_key(drawing):
 
 def _identity(stroke):
     style = stroke['style']
+    if stroke['drawing']['type'] == 'f':
+        return ('fill', tuple(map(_float32, stroke['operands'])), tuple(map(_float32, stroke['ctm'])),
+                style['color_space'], tuple(map(_float32, style['color'])), style['intent'],
+                tuple((key, *value) for key, value in sorted((style.get('extgstate') or {}).get('fields', {}).items())),
+                (style.get('extgstate') or {}).get('name'))
     key = (tuple(map(_float32, stroke['operands'])),
            tuple(map(_float32, stroke['ctm'])),
            tuple(_float32(style[k]) for k in ('width', 'line_cap', 'line_join', 'miter')),
@@ -113,6 +139,8 @@ def _records(page, data=None):
     data = page.read_contents() if data is None else data
     state = {'styles': _DEFAULTS.copy(), 'matrices': [], 'blocked': False,
              'clip': False, 'extgstate': None, 'extgstate_raw': None,
+             'fill_color': (['gray', 0.0], '0 g'), 'fill_intent': None,
+             'fill_gs': None, 'fill_gs_raw': None, 'fill_blocked': False,
              'device_ctm': tuple(page.transformation_matrix)}
     stack, path, records = [], [], []
     marked = []
@@ -131,6 +159,10 @@ def _records(page, data=None):
             values = ([list(map(float, args[0])), float(args[1])] if op == b'd'
                       else list(map(float, args)))
             state['styles'][op.decode()] = values, raw
+        elif op in (b'g', b'rg'):
+            state['fill_color'] = (['gray' if op == b'g' else 'rgb', *map(float, args)], raw)
+        elif op in (b'k', b'cs', b'sc', b'scn'):
+            state['fill_color'] = (['unsupported'], raw)
         elif op in (b'G', b'RG'):
             state['styles']['color'] = (['gray' if op == b'G' else 'rgb',
                                         *map(float, args)], raw)
@@ -138,6 +170,10 @@ def _records(page, data=None):
             # 后出现的 G/RG 可重设当前描边色彩空间。
             state['styles']['color'] = (['unsupported'], raw)
         elif op == b'gs':
+            fill_gs = _fill_state(page, args[0])
+            if fill_gs is None or state['fill_gs'] not in (None, fill_gs):
+                state['fill_blocked'] = True
+            state['fill_gs'], state['fill_gs_raw'] = fill_gs, raw
             gs = _extgstate(page, args[0])
             if gs is None:
                 state['blocked'] = True
@@ -148,6 +184,10 @@ def _records(page, data=None):
                 state['extgstate_raw'] = raw
         elif op in (b'ri', b'i'):
             state['blocked'] = True
+            if op == b'ri' and args[0] in ('/Perceptual', '/RelativeColorimetric', '/AbsoluteColorimetric', '/Saturation'):
+                state['fill_intent'] = (str(args[0]), raw)
+            else:
+                state['fill_blocked'] = True
         elif op in (b'BMC', b'BDC'):
             marked.append(op == b'BDC' and _metadata_mark(page, args))
         elif op == b'EMC':
@@ -215,6 +255,34 @@ def _records(page, data=None):
                                             'path': [data[p[2]:p[3]].decode('latin1') for p in path]+[raw]},
                                         'drawing': drawing, 'rect': ink,
                                         '_ranges': [(p[2], p[3]) for p in path]+[(start, end)]})
+            elif (op == b'f' and len(path) == 1 and path[0][0] == b're' and path[0][4] == ctm
+                  and not state['fill_blocked'] and not state['clip'] and all(marked)
+                  and state['fill_color'][0][0] in ('gray', 'rgb') and ctm[0] == ctm[3] and ctm[0] > 0
+                  and ctm[1] == ctm[2] == 0):
+                operands = path[0][1]
+                x, y, w, h = map(_float32, operands)
+                # 与 MuPDF 的 re 操作一致，先在源坐标求右上角，再变换至页面坐标。
+                if 0 < h*ctm[0] <= .8 and 3 < w*ctm[0] < 65:
+                    box = fitz.Rect(x, y, _float32(x+w), _float32(y+h)) * fitz.Matrix(*state['device_ctm'])
+                    color, color_op = state['fill_color']
+                    intent = state['fill_intent']
+                    style = {'color_space': color[0], 'color': color[1:],
+                             'intent': intent[0] if intent else None}
+                    native = [intent[1]] if intent else []
+                    if state['fill_gs']:
+                        style['extgstate'] = state['fill_gs']
+                        native.append(state['fill_gs_raw'])
+                    drawing = dict.fromkeys(_FIELDS)
+                    drawing.update(items=[['re', list(box), 1]], type='f', rect=list(box), layer='',
+                                   even_odd=False, fill_opacity=1.0,
+                                   fill=list(map(_float32, color[1:]*3 if color[0]=='gray' else color[1:])))
+                    begin, finish = path[0][2:4]
+                    records.append({'page': page.number+1, 'operands': operands, 'ctm': list(ctm),
+                                    'page_matrix': list(page.transformation_matrix),
+                                    'device_ctm': list(state['device_ctm']), 'style': style, 'drawing': drawing,
+                                    'rect': list(box), 'commands': {'state': native+[color_op],
+                                    'ctm': state['matrices'][:], 'path': [data[begin:finish].decode('latin1'), raw]},
+                                    '_ranges': [(begin, finish), (start, end)]})
             path = []
         elif path:
             # m 到 S 之间夹有图形状态或文字，即不能认作独立可移动笔画。
@@ -314,7 +382,7 @@ def _replay(page, stroke, shift):
     gs = stroke['style'].get('extgstate')
     # 重放原资源名，不复制/覆盖目标资源；同名字段有任何差异就拒绝。
     if gs is not None and (gs['fields']['OP'] != ['bool', 'false']
-                           or _extgstate(page, gs['name']) != gs):
+                           or (_fill_state if stroke['drawing']['type']=='f' else _extgstate)(page, gs['name']) != gs):
         raise ValueError('Inline stroke ExtGState resource is missing or changed')
     inverse = ~page.transformation_matrix
     dx, dy = map(float, shift)

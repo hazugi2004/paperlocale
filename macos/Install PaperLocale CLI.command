@@ -20,23 +20,27 @@ wheel="$archive_dir/paperlocale-$version-py3-none-any.whl"
 [[ -f "$wheel" ]] || fail "找不到安装文件 ${wheel}。请重新解压完整的 ZIP。"
 
 python=''
-for name in python3.12 python3.13 python3.11 python3.10 python3; do
+for name in python3.12 python3.13 python3.11 python3; do
     if candidate="$(command -v "$name")" &&
-        "$candidate" -c 'import sys; sys.exit(not (3, 10) <= sys.version_info[:2] <= (3, 13))'; then
+        "$candidate" -c 'import sys; sys.exit(not (3, 11) <= sys.version_info[:2] <= (3, 13))'; then
         python="$candidate"
         break
     fi
 done
-[[ -n "$python" ]] || fail '需要 Python 3.10–3.13。安装 Python 3.12 后重新运行此文件。'
+[[ -n "$python" ]] || fail '需要 Python 3.11–3.13。安装 Python 3.12 后重新运行此文件。'
 
 # 与 App 默认路径一致。每个发布版本独立存放，重跑可以继续完成此前中断的安装。
 venv="$HOME/Library/Application Support/PaperLocale/cli/$version"
 "$python" -m venv "$venv" || fail "无法创建 Python 环境。请检查安装目录是否可写：$venv"
-# 重装 PaperLocale 本身以确保现有同版本环境也加载本 ZIP 中的文件；依赖交给第二步补齐。
-"$venv/bin/python" -m pip install --force-reinstall --no-deps "$wheel" ||
-    fail '安装随附的 PaperLocale wheel 失败。请检查文件是否完整后重试。'
-"$venv/bin/python" -m pip install "${wheel}[layout]" ||
+"$venv/bin/python" -m pip install --force-reinstall "${wheel}[layout]" ||
     fail '安装排版依赖失败。请检查网络和上方的 pip 输出后重试。'
+# 整篇和旧模式需要不相容的 BabelDOC/PyMuPDF；旧断点在同版本目录内的独立环境中恢复。
+legacy="$venv/legacy-layout"
+"$python" -m venv "$legacy" || fail "无法创建旧排版环境：$legacy"
+"$legacy/bin/python" -m pip install --force-reinstall "${wheel}[legacy-layout]" ||
+    fail '安装旧排版依赖失败。请检查网络和上方的 pip 输出后重试。'
+"$venv/bin/python" -m pip check && "$legacy/bin/python" -m pip check ||
+    fail '安装后的排版依赖检查失败。'
 
 cli="$venv/bin/paperlocale"
 cli_version="$("$cli" --version)" || fail '无法启动安装后的 PaperLocale CLI。'

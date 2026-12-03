@@ -188,6 +188,61 @@ _CSIRO_MICRO_SIGN_FONT = 'b9d6ef35dc6e4462eec47d6792fdb18affc5982fc047f7024d86ea
 _CSIRO_MICRO_SIGN_OUTLINE = ('cff', 1000, 'd75eac9a1dde07756f23b7f8d4b1202d01db028b9c82d58faaefeb25608ccb6a')
 
 
+# Hermann 等 2023 原文第 11、22、25 页。出版社用有字宽的短音符和锐音符
+# 先绘重音、再退回绘制基字。独立间距符号即使轮廓相同，仍须保留原义。
+REVIEWED_SPACING_ACCENTS = {
+    ('pfa', 1000, '745197b23193d27d119e3d0b5308a6d8116d46c8b14d29e7c501305974545566', '˘'): '\u0306',
+    ('pfa', 1000, 'e4d5739b6630f9c676ab999eed0211e49c3fff6f9788c952ec0c80a723ee5352', '´'): '\u0301',
+}
+
+
+def _compose_spacing_accents(page, line, cache):
+    """核对同一原字体和字框中心，只合成确实覆在拉丁基字上的重音。"""
+    chars = [(char, span) for span in line['spans'] for char in span['chars']]
+    consumed = set()
+    for (mark, left), (base, right) in zip(chars, chars[1:]):
+        if (mark['c'] not in {'˘', '´'} or 'native_text' in mark or 'native_text' in base
+                or not base['c'].isascii() or not base['c'].isalpha()):
+            continue
+        size = right['size']
+        m, b = mark['bbox'], base['bbox']
+        # 实测左右中心相差 <0.006 pt，基线相差 0.10 pt（字号 9.96 pt）。
+        # 两端均在基字宽度内，拒绝贴着基字排版的普通间距符号。
+        if (left['font'] != right['font'] or abs(left['size'] - size) > .02
+                or abs(mark['origin'][1] - base['origin'][1]) > .03 * size
+                or m[0] < b[0] - .01 or m[2] > b[2] + .01
+                or abs((m[0] + m[2]) - (b[0] + b[2])) > .04 * size):
+            continue
+        pair = [{'text': c['c'], 'rect': c['bbox'], 'origin': c['origin']} for c in (mark, base)]
+        glyphs = _source_anchor_glyphs(page, pair, cache)
+        if not glyphs or len(glyphs) != 2 or glyphs[0]['xref'] != glyphs[1]['xref']:
+            continue
+        glyph = glyphs[0]
+        if glyph.get('truetype') or 'source_code' in glyph:
+            continue
+        key = ('spacing-accent', glyph['xref'], glyph['name'], mark['c'])
+        if key not in cache:
+            _, outlines, scale, kind = cache[glyph['xref']]
+            pen = RecordingPen()
+            outlines[glyph['name']].draw(pen)
+            signature = hashlib.sha256(repr(pen.value).encode()).hexdigest()
+            cache[key] = REVIEWED_SPACING_ACCENTS.get((kind, 1 / scale, signature, mark['c']))
+        combining = cache[key]
+        if not combining:
+            continue
+        composed = unicodedata.normalize('NFC', base['c'] + combining)
+        if len(composed) != 1:
+            continue
+        mark['native_text'], mark['c'] = mark['c'], combining
+        base['native_text'], base['c'] = base['c'], composed
+        base['native_prefix'] = mark
+        consumed.add(id(mark))
+    if consumed:
+        for span in line['spans']:
+            span['chars'] = [char for char in span['chars'] if id(char) not in consumed]
+        line['spans'] = [span for span in line['spans'] if span['chars']]
+
+
 def _compose_overlaid_acute(line):
     """将一个已验证的重音及其紧邻基字合成单个 NFC 字母。"""
     chars = [(char, span['size']) for span in line['spans'] for char in span['chars']]
@@ -216,7 +271,7 @@ def _compose_overlaid_acute(line):
 
 def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_math=False,
                              reviewed_brackets=False, reviewed_decimals=False, reviewed_type1=False,
-                             reviewed_overlays=False, reviewed_micro_sign=False):
+                             reviewed_overlays=False, reviewed_micro_sign=False, reviewed_spacing_accents=False):
     """新计划专用：已核验异常轮廓恢复语义；无墨迹字符恢复空白。
 
     不推断未知控制码，也不向模型传入乱码。空白要由实际原字形的空
@@ -288,3 +343,5 @@ def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_ma
                         overlaid_acute |= semantic == '\u0301'
             if overlaid_acute:
                 _compose_overlaid_acute(line)
+            if reviewed_spacing_accents and any(c['c'] in {'˘', '´'} for s in line['spans'] for c in s['chars']):
+                _compose_spacing_accents(page, line, cache)

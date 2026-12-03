@@ -97,7 +97,7 @@ def test_micro_sign_uses_verified_original_glyph_and_preserves_a_quantity(tmp_pa
         old = extract_layout(source, paragraph=True, symbol_revision=8)
         modern = extract_layout(source, paragraph=True)
         assert old['blocks'] == unverified['blocks']
-        assert modern['symbol_revision'] == 9
+        assert modern['symbol_revision'] == 10
         for name, plan in [('old', old), ('modern', modern)]:
             path = tmp_path / f'{name}.json'
             save_json(path, plan)

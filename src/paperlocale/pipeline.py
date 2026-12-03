@@ -7,28 +7,40 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
+from subprocess import TimeoutExpired
 
-from .contracts import FORMULA_RE, read_jsonl, segment_id, validate_translation, write_jsonl_atomic
+from .contracts import (
+    FORMULA_RE,
+    read_jsonl,
+    segment_id,
+    unexpected_placeholder_aliases,
+    validate_translation,
+    write_jsonl_atomic,
+)
 from .domains import DomainPack
-from .providers import Segment, TranslationContext, TranslationProvider
+from .providers import CodexLocalProvider, Segment, TranslationContext, TranslationProvider
 
 
 def restored_content_errors(source: str, target: str, anchors: dict | None) -> list[str]:
     """检查恢复后的完整句子；只识别有证据的缺口，不声称自动证明语义忠实。
 
-    anchors=None 表示旧引擎没有锚点上下文，保持其兼容行为；空映射表示
-    段落确无锚点，仍需检查源文括号。源文自己的不配对结构不能擅自修正。
+    anchors=None 表示没有锚点上下文，只检查伪造标记；空映射表示段落确无
+    锚点，仍需检查源文括号。源文自己的不配对结构不能擅自修正。
     """
+    leaked = unexpected_placeholder_aliases(" ".join((source, *(anchors or {}).values())), target)
+    errors = [f'restored_content unexpected placeholder: {leaked!r}'] if leaked else []
     if anchors is None:
-        return []
+        return errors
     from .source_layout import anchor_errors
     markers = FORMULA_RE.findall(source)
     if any(marker not in anchors for marker in markers):
-        return ['restored_content 缺少源锚点上下文']
+        return errors + ['restored_content 缺少源锚点上下文']
     unit = {'source': source, 'anchors': [{'text': anchors[m]} for m in markers]}
-    errors = ['restored_content ' + e for e in anchor_errors(unit, target)]
+    errors.extend('restored_content ' + e for e in anchor_errors(unit, target))
     # 本次观察到碎片翻译以省略号代替真实内容；原文已有省略号则不误报。
     if re.search(r'…|\.{3}', target) and not re.search(r'…|\.{3}', source + ''.join(anchors.values())):
         errors.append('restored_content 原文没有省略号，译文不得用省略号代替未翻译内容')
@@ -64,6 +76,130 @@ def _duplicate_anchor_closer(source: str, target: str, anchors: dict[str, str]) 
     if depth == 0:
         return marker, end
     return None
+
+
+def _unpaired_appendix_citation(source: str, target: str, anchors: dict[str, str]) -> tuple[str, int, str] | None:
+    """用句读引出附录与引文，保留出版社锚点中原有的孤立右括号。"""
+    surname = r"[^\W\d_]+"
+    citation = re.search(
+        rf"\bAppendix (?P<appendix>[A-Z]\d?); (?P<authors>{surname} and {surname}),\s*"
+        r"(?P<marker>\{v\d+\})\.(?=\s|$)",
+        source,
+    )
+    if not citation:
+        return None
+    marker = citation['marker']
+    if not re.fullmatch(r'[12]\d{3}[a-z]?[)）]', anchors[marker]):
+        return None
+    # 两侧分别平衡才能排除正常闭合的外层括号或另一处源文残缺。
+    from .source_layout import anchor_errors
+    outside = source[:citation.start('marker')], source[citation.end('marker'):]
+    if any(anchor_errors({'source': '', 'anchors': []},
+                         FORMULA_RE.sub(lambda match: anchors[match.group()], fragment))
+           for fragment in outside):
+        return None
+    appendix, authors = map(re.escape, (citation['appendix'], citation['authors']))
+    addition = re.search(
+        rf"(?<=[\u3400-\u9fff0-9])[(（]\s*(?P<see>见)?\s*附录\s*{appendix}\s*[;；]\s*"
+        rf"{authors}\s*[,，]\s*{re.escape(marker)}",
+        target,
+    )
+    if addition:
+        return marker, addition.start(), '，' if addition['see'] else '，见'
+    return None
+
+
+def _abbreviation_from_retry(source: str, initial: str, retry: str) -> tuple[str, dict] | None:
+    """从重试稿的条件句取回缺失的缩写指代，保留首稿的量值、方向及全部锚点。"""
+    from .contracts import scientific_quantities
+
+    matches = list(re.finditer(
+        r'(?:^|(?<=[。！？]))\s*只有[在当](?P<insert>\s*(?P<abbr>[A-Z]{2,})\s*所对应的)'
+        r'(?P<body>[\u3400-\u9fff]{2,}?(?<![不未非])(?P<relation>低于|高于)[^。！？]*)', retry,
+    ))
+    if len(matches) != 1 or sorted(FORMULA_RE.findall(source)) != sorted(FORMULA_RE.findall(retry)):
+        return None
+    change = matches[0]
+    body, abbreviation = change['body'], change['abbr']
+    token = re.compile(rf'(?<![A-Za-z0-9_]){abbreviation}(?![A-Za-z0-9_])')
+    expected = len(token.findall(source))
+    if (FORMULA_RE.search(body) or token.search(body) or expected != len(token.findall(initial)) + 1
+            or len(token.findall(retry)) != expected):
+        return None
+    # 去掉重试新增的指代后，原条件、量、上下方向和主句必须在首稿逐字相同。
+    # 只借用新增短语；首稿自己的「只有在/只有当」和其他句子都保留。
+    originals = list(re.finditer(
+        r'(?:^|(?<=[。！？]))\s*只有[在当](?=' + re.escape(body) + r'(?:[。！？]|$))', initial,
+    ))
+    quantities = scientific_quantities(body)
+    if len(originals) != 1 or len(quantities) != 1:
+        return None
+    key = quantities[0].signature
+    # 三方以唯一的同一物理量（如 4.6 m）定位句子。原文还须以该缩写作为
+    # 条件的主语；从邻句或另一测量对象借来的缩写不能补到这里。
+    for text in (source, initial, retry):
+        if sum(q.signature == key for q in scientific_quantities(text)) != 1:
+            return None
+    direction = {'低于': 'below', '高于': 'above'}[change['relation']]
+    sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z])', source)
+    if not any(
+        not FORMULA_RE.search(sentence) and len(token.findall(sentence)) == 1
+        and re.search(rf'\bwhen\s+(?:the\s+)?{abbreviation}\s+is\s+{direction}\b', sentence, re.I)
+        and any(q.signature == key for q in scientific_quantities(sentence))
+        for sentence in sentences
+    ):
+        return None
+    offset = originals[0].end()
+    return initial[:offset] + change['insert'] + initial[offset:], {
+        'kind': 'restored_abbreviation_referent', 'abbreviation': abbreviation,
+        'quantity': key, 'offset': offset, 'inserted': change['insert'],
+    }
+
+
+def _postpose_when_condition(source: str, target: str) -> tuple[str, dict] | None:
+    """仅复位已知角色的完整主句和 when 条件，保留各自的模型、量与限定语。"""
+    expected, actual = FORMULA_RE.findall(source), FORMULA_RE.findall(target)
+    if len(actual) != len(expected) or len(set(expected)) != len(expected):
+        return None
+    changed = [i for i, (a, b) in enumerate(zip(expected, actual)) if a != b]
+    if len(changed) != 2 or changed[1] != changed[0] + 1:
+        return None
+    first, second = changed
+    effect, difference = expected[first], expected[second]
+    if (actual[first], actual[second]) != (difference, effect):
+        return None
+
+    # 仅接受明确、肯定的“纳入…对 A 影响大，当两种模拟的 B 同时相差较大”
+    # 结构。only when、否定、嵌套条件或改变影响程度均不符合这里的原文证据。
+    source = ' '.join(source.split())
+    model = r'[A-Z][A-Z0-9_-]*'
+    frame = re.search(
+        r'(?:^|[,;])\s*suggesting that the inclusion of (?P<entity>[a-z]+) has a large (?:effect|impact) on\s*'
+        + re.escape(effect) + r'\s*,?\s+when there is a coincidental and large difference in\s*'
+        + re.escape(difference) + rf' between the (?P<left>{model}) and (?P<right>{model}) simulations\.',
+        source)
+    if not frame or frame['left'] == frame['right']:
+        return None
+    left, right = re.escape(frame['left']), re.escape(frame['right'])
+    phrase = re.search(
+        r'(?:^|[，,。；;：:])\s*(?:结果表明|这表明|表明|提示)\s*[,，：:]?\s*(?P<both>当\s*(?P<condition>'
+        + left + r'\s*[和与]\s*' + right + r'\s*模拟的\s*' + re.escape(difference)
+        + r'\s*(?:也|同时)?\s*存在较大差异)\s*时\s*[,，]\s*'
+        + r'(?P<main>纳入\s*(?P<entity>[\u3400-\u9fff]{2,10}?)\s*(?:会\s*)?对\s*' + re.escape(effect)
+        + r'\s*(?:产生较大影响|有较大影响|的影响较大)))(?=\s*(?:[。.！？!?]|$))', target)
+    if not phrase:
+        return None
+    # 用前文同一英文对象的另一个“impact of … on {锚点}”及其中文对应独立核实
+    # “纳入”的对象。没有这个见证，不能只因两个公式相邻就认可修订。
+    witnesses = re.findall(r'\b(?:impact|effect) of ' + re.escape(frame['entity']) + r' on\s*('
+                           + FORMULA_RE.pattern + ')', source[:frame.start()])
+    if not any(re.search(re.escape(phrase['entity']) + r'\s*对\s*' + re.escape(anchor)
+                         + r'\s*的影响', target[:phrase.start('both')]) for anchor in witnesses):
+        return None
+    replacement = phrase['main'] + '，这种情况出现在' + phrase['condition'] + '时'
+    return target[:phrase.start('both')] + replacement + target[phrase.end('both'):], {
+        'kind': 'postposed_when_condition', 'effect_anchor': effect, 'difference_anchor': difference,
+    }
 
 
 def make_batches(
@@ -158,14 +294,21 @@ def translate_segment_file(
                 and errors[0].startswith('restored_content 还原固定锚点后括号不配对：')):
             anchors = (anchor_text or {}).get(segment.id, {})
             duplicate = _duplicate_anchor_closer(segment.source, target, anchors)
-            if duplicate is not None:
-                marker, index = duplicate
-                normalized = target[:index] + target[index + 1:]
+            appendix = None if duplicate else _unpaired_appendix_citation(segment.source, target, anchors)
+            if duplicate or appendix:
+                if duplicate:
+                    marker, index = duplicate
+                    kind, replacement = 'duplicate_anchor_closer', ''
+                else:
+                    marker, index, replacement = appendix
+                    kind = 'unpaired_appendix_citation'
+                normalized = target[:index] + replacement + target[index + 1:]
                 if not full_errors(segment.source, normalized, segment.id, domain):
                     row['target'] = normalized
-                    row['normalization'] = {
-                        'kind': 'duplicate_anchor_closer', 'anchor': marker, 'removed': target[index],
-                    }
+                    normalization = {'kind': kind, 'anchor': marker, 'removed': target[index]}
+                    if replacement:
+                        normalization['replacement'] = replacement
+                    row['normalization'] = normalization
                     return row, []
         return row, errors
 
@@ -197,7 +340,8 @@ def translate_segment_file(
         else:
             errors = full_errors(source, target, sid, domain)
         if errors:
-            if all(error.startswith(("quantity ", "scientific_literal ", "restored_content ")) for error in errors):
+            if all(error.startswith(("quantity ", "scientific_literal ", "restored_content ", "figure_panel "))
+                   for error in errors):
                 quantity_rejections.append({**row, "errors": errors, "origin": "cached_quantity_validation"})
                 continue
             from .diagnostics import LocatedError
@@ -258,15 +402,43 @@ def translate_segment_file(
         else max_characters
     )
     provenance = provider.provenance() if pending else None
-    for batch in make_batches(
+    planned = make_batches(
         pending,
         max_segments=effective_max_segments,
         max_characters=effective_max_characters,
-    ):
-        from .diagnostics import LocatedError
+    )
+    batches = deque((batch, False) for batch in planned)
+    while batches:
+        batch, already_split = batches.popleft()
+        from .diagnostics import LocatedError, SplitCodexBatchTimeout
         try:
             translated = provider.translate(batch, context)
         except Exception as error:
+            if isinstance(provider, CodexLocalProvider) and isinstance(error, TimeoutExpired):
+                if contract_repair and len(batch) > 1 and not already_split:
+                    # 按源字符数在段间二分；不改变正常批界、模型、上下文或子批的门禁。
+                    sizes = list(accumulate(len(segment.source) for segment in batch))
+                    cut = min(range(1, len(batch)), key=lambda n: abs(2 * sizes[n - 1] - sizes[-1]))
+                    children = (batch[:cut], batch[cut:])
+                    audit_path = translations_path.with_name('codex_batch_splits.jsonl')
+                    history = read_jsonl(audit_path) if audit_path.exists() else []
+                    history.append({
+                        'reason': 'codex_process_timeout', 'timeout_seconds': error.timeout,
+                        'parent_ids': [segment.id for segment in batch], 'parent_characters': sizes[-1],
+                        'child_ids': [[segment.id for segment in child] for child in children],
+                        'child_characters': [sizes[cut - 1], sizes[-1] - sizes[cut - 1]],
+                    })
+                    write_jsonl_atomic(audit_path, history)
+                    print(f'PaperLocale：Codex 请求超时，{len(batch)} 段拆为 '
+                          f'{cut} 和 {len(batch) - cut} 段，各尝试一次。', flush=True)
+                    batches.extendleft((child, True) for child in reversed(children))
+                    continue
+                # 原异常的命令行含临时文件路径；界面只显示实测时限和受影响的段。
+                failure = SplitCodexBatchTimeout if already_split else LocatedError
+                message = f'Codex 翻译进程超过 {error.timeout} 秒。'
+                if already_split:
+                    message += '拆分后的子批仍超时，已保留通过的译文。'
+                raise failure(message, [{'id': x.id, 'source': x.source} for x in batch], 'provider') from error
             # 服务失败可能涉及整个批次，明确标为批次上下文，不指控其中某句。
             raise LocatedError(str(error), [{'id': x.id, 'source': x.source} for x in batch], 'provider') from error
         if [item.id for item in translated] != [item.id for item in batch]:
@@ -312,7 +484,12 @@ def translate_segment_file(
             try:
                 repaired = provider.translate(repair_batch, repair_context)
             except Exception as error:
-                raise LocatedError(str(error), [{'id': x.id, 'source': x.source} for x in repair_batch], 'provider') from error
+                affected = [{'id': x.id, 'source': x.source} for x in repair_batch]
+                if already_split and isinstance(error, TimeoutExpired):
+                    # 子批的定向修订继续沿用已消耗的拆分预算，不能由外层再次自动调用。
+                    message = f'Codex 拆分子批的内容修订超过 {error.timeout} 秒，已保留通过的译文。'
+                    raise SplitCodexBatchTimeout(message, affected, 'provider') from error
+                raise LocatedError(str(error), affected, 'provider') from error
             if [item.id for item in repaired] != [item.id for item in repair_batch]:
                 raise ValueError("Provider 修复重试返回顺序或 ID 与输入批次不一致")
 
@@ -320,23 +497,35 @@ def translate_segment_file(
             final_rejected: list[dict[str, object]] = []
             for source_segment, result in zip(repair_batch, repaired):
                 row, errors = check_new_candidate(source_segment, result.target)
+                repair_kind = 'provider_retry'
+                initial = rejected_by_id[source_segment.id]
+                initial_errors = initial['errors']
+                attempts = [{'target': initial['target'], 'errors': initial_errors},
+                            {'target': result.target, 'errors': errors}]
+                if len(errors) == 1 and errors[0].startswith('restored_content 固定公式/引用锚点的数量或顺序改变'):
+                    recovered = None
+                    if len(initial_errors) == 1 and initial_errors[0].startswith('abbreviation 标记缺失'):
+                        recovered = _abbreviation_from_retry(source_segment.source, initial['target'], result.target)
+                    if recovered is None:
+                        recovered = _postpose_when_condition(source_segment.source, result.target)
+                    if recovered:
+                        candidate, evidence = recovered
+                        if not full_errors(source_segment.source, candidate, source_segment.id, domain):
+                            row.update(target=candidate, normalization=evidence)
+                            repair_kind = evidence['kind']
+                            if repair_kind == 'postposed_when_condition':
+                                row['attempts'] = attempts
+                            errors = []
                 if errors:
-                    initial = rejected_by_id[source_segment.id]
                     final_rejected.append(
                         {
                             **row,
                             "errors": errors,
-                            "attempts": [
-                                {
-                                    "target": initial["target"],
-                                    "errors": initial["errors"],
-                                },
-                                {"target": result.target, "errors": errors},
-                            ],
+                            "attempts": attempts,
                         }
                     )
                     continue
-                repaired_accepted.append({**row, "provider": provenance})
+                repaired_accepted.append({**row, "provider": provenance, "contract_repair": repair_kind})
 
             if repaired_accepted:
                 ordered.extend(repaired_accepted)

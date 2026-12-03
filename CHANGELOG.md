@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.8.19 — 2026-12-03
+
+- Preserve native overbars, duration subscripts, and stacked indices when reflowing translated PDF text.
+- Translate data qualifiers adjacent to protected author–year citations.
+- Distinguish flow-meter names from actual length units and keep area-weighted averages explicit.
+- Update the atmospheric-science glossary to 2.1.6 and retain saved-task compatibility.
+- See [installation and release details](docs/releases/v0.8.19.md).
+
 ## 0.8.17 — 2026-12-02
 
 - Keep inline superscripts with comma-separated labels attached to their base and subscript when reflowing translated paragraphs. Preserve the original glyphs and vertical positions, including signed subscripts.

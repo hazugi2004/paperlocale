@@ -58,7 +58,13 @@ PUBLICATION_PROFILES = [
     ('Diversity and Distributions', 'wiley', r'10\.1111/ddi\.|^[ \t]*diversity and distributions(?=[ \t]*(?:,|\d|$))'),
     ('Global Change Biology Communications', 'wiley', r'10\.1002/gcb4\.|^[ \t]*(?:global change biology communications|global change bio\.[ \t]*comms\.)(?=[ \t]*(?:,|\d|$))'),
 ]
-JOURNAL_RULES_VERSION = 2
+# v2 的识别结果已写入历史版面计划。v3 只新增已核实的独立刊头和本刊 DOI 行，
+# 以免把页边正文中提到 Nature Geoscience 的完整句子也标作出版信息。
+PUBLICATION_PROFILES_V3 = [*PUBLICATION_PROFILES, (
+    'Nature Geoscience', 'nature',
+    r'^(?:nature[ \t]+geoscience|(?:doi[ \t]*:[ \t]*)?(?:https?://(?:dx\.)?doi\.org/)?10\.1038/s41561-[\w.-]+)$',
+)]
+JOURNAL_RULES_VERSION = 3
 DOI_LINE = re.compile(r'(?:doi\s*:\s*)?(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+', re.I)
 JOURNAL_SITE_LINE = re.compile(r'(?:journal homepage:\s*)?(?:https?://)?(?P<site>[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/\S+)', re.I)
 
@@ -66,8 +72,9 @@ JOURNAL_SITE_LINE = re.compile(r'(?:journal homepage:\s*)?(?:https?://)?(?P<site
 def journal_profiles(rules_version):
     if rules_version == 1:
         return PROFILES
-    if rules_version == JOURNAL_RULES_VERSION:
-        return [row for row in PROFILES if row[0] != 'Atmospheric Research'] + PUBLICATION_PROFILES
+    if rules_version in (2, 3):
+        publication_profiles = PUBLICATION_PROFILES if rules_version == 2 else PUBLICATION_PROFILES_V3
+        return [row for row in PROFILES if row[0] != 'Atmospheric Research'] + publication_profiles
     raise ValueError(f'不支持的刊名规则版本：{rules_version}')
 
 
@@ -100,7 +107,7 @@ def identify_journal(source: Path, *, related=True, earths_future=True, rules_ve
     必须保持原来的刊物归属，不能使已有分类或计划身份因新增规则而变化。
     """
     profiles = [row for row in journal_profiles(rules_version) if earths_future or row[0] != "Earth's Future"]
-    publication_names = {name for name, _, _ in PUBLICATION_PROFILES}
+    publication_names = {name for name, _, _ in PUBLICATION_PROFILES_V3}
     with fitz.open(source) as doc:
         front = [p.get_text() for p in list(doc)[:3]]
         fields = [str(doc.metadata.get(k) or '') for k in ('subject', 'title')]

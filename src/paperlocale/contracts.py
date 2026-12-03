@@ -14,12 +14,27 @@ from collections import Counter
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from unicodedata import normalize
 
 from .domains import DomainPack, GlossaryEntry
-from .quantities import Quantity, find_quantities, hide_spans, standalone_units
+from .quantities import Quantity, find_quantities, hide_spans, standalone_units, unit_label
 
 FORMULA_RE = re.compile(r"\{v\d+\}")
 STYLE_RE = re.compile(r"<style\s+id=['\"]\d+['\"]>|</style>", re.IGNORECASE)
+# 模型可能保留了合法的 {v8}，又在普通指代处写出 {v8_PLACEHOLDER}。
+# 只拦截带有明确内部后缀的花括号词元，不把 {v8_i} 等数学记号视为占位符。
+_PLACEHOLDER_ALIAS_RE = re.compile(r"\{\s*v\s*[0-9]+\s*_\s*placeholder\s*\}", re.IGNORECASE)
+
+
+def unexpected_placeholder_aliases(source: str, target: str) -> list[str]:
+    """返回译文新增的伪造标记，保留原文以示例形式印出的相同字面量。"""
+    def count(text):
+        return Counter(re.sub(r"\s+", "", token).casefold()
+                       for token in _PLACEHOLDER_ALIAS_RE.findall(normalize("NFKC", text)))
+
+    return list((count(target) - count(source)).elements())
+
+
 # 中文译文常把“获取”“下载”等词直接接在 URL 或 DOI 后。汉字必须作为
 # 标识符边界，否则完整保留的网址会因中文后缀而被误判为篡改。
 URL_RE = re.compile(
@@ -307,11 +322,53 @@ def glossary_abbreviation_text(text: str, domain: DomainPack | None) -> str:
     return "".join(pieces)
 
 
+_CALENDAR_YEAR = r"(?:18|19|20)\d{2}"
+_DATED_IMPACT = r"(?:affected|extended|reached|spread)\b"
+# “the … events”也可能是真次数。只有同句随后按另一个年份并列叙述影响，
+# 才把这两个有序端点作为事件日期。频率、抽样计数和不同物理单位不匹配。
+_DATED_EVENTS = re.compile(
+    rf"\bthe\s+(?P<years>(?P<first>{_CALENDAR_YEAR})\s*[-‐‑–—]\s*(?P<last>{_CALENDAR_YEAR}))\s+events?\b"
+    rf"(?=\s+{_DATED_IMPACT}[^.!?;,]*,\s*(?:and|while|whereas)\s+"
+    rf"{_CALENDAR_YEAR}(?:\s+and\s+{_CALENDAR_YEAR})?\s+(?:also\s+)?{_DATED_IMPACT})", re.I)
+_ZH_DATED_EVENTS = re.compile(
+    rf"(?<!\d)(?P<years>(?P<first>{_CALENDAR_YEAR})\s*年?\s*(?P<join>[-‐‑–—至到和及])\s*(?P<last>{_CALENDAR_YEAR}))"
+    r"(?:\s*年(?:期间|间)?(?:内)?(?:发生|出现)?的?\s*(?:[高低]?\s*[A-Z]{2,}[A-Z0-9]*\s*)?|\s*)事件"
+    r"(?!\s*(?:[/／·⋅每⁻^]|(?:yr|years?)\b|年\s*[-−⁻]))")
+
+
+def calendar_event_ranges(text: str) -> list[re.Match[str]]:
+    """返回有同句年份对照的事件日期，匹配位置同时供模型提示和翻译合同使用。"""
+    return [m for m in _DATED_EVENTS.finditer(text) if m["first"] < m["last"]]
+
+
 def scientific_quantities(text: str):
     """在翻译链路统一读取数字、单位、完整统计分母及其原文位置。"""
     excluded = [match.span() for pattern in (URL_RE, DOI_RE, FORMULA_RE, STYLE_RE)
                 for match in pattern.finditer(text)]
+    excluded.extend(m.span("years") for m in calendar_event_ranges(text))
     return find_quantities(text, excluded, statistics=True)
+
+
+def _standalone_unit_counts(text: str) -> tuple[Counter[str], bool]:
+    """统计独立单位，并记录会被误读为“事件×年”的普通英语名词。"""
+    # 只在计数时规范中文分母的位置，不把相邻数值拼成新的数值/单位对。
+    text = re.sub(r"每([年天日])的?秒数", r"秒/\g<1>", text)
+    units: Counter[str] = Counter()
+    event_year_prose = False
+    for start, end, label in standalone_units(text):
+        # 独立单位按因子排序。只有这两种带限定词的普通词组应排除；
+        # 同段的 event·year 和 event yr−1 仍须分别保留乘积和频率。
+        if label == "event yr":
+            phrase = text[start:end]
+            event_year = (re.fullmatch(r"event\s+years?", phrase, re.I)
+                          and re.search(r"\bthe\s+\Z", text[:start], re.I))
+            multi_year_event = (re.fullmatch(r"year\s+events?", phrase, re.I)
+                                and re.search(r"\bmulti[-‐‑]\Z", text[:start], re.I))
+            if event_year or multi_year_event:
+                event_year_prose = True
+                continue
+        units[label] += 1
+    return units, event_year_prose
 
 
 def unresolved_statistical_denominator(source: str) -> str | None:
@@ -378,7 +435,8 @@ def _quantity_validation_text(text: str) -> str:
     units = {"kilometer": "km", "kilometre": "km", "meter": "m", "metre": "m"}
     # 中文把频率分母放在数值之前；仅规范明确的“每年…N次”结构，
     # 比较词和数值原样保留，不把相隔任意句子的“年”“事件”拼成单位。
-    text = re.sub(r'每(十年|年|天|日|小时)(平均)?(不到|少于|超过|约)?\s*(\d+(?:\.\d+)?)\s*(?:次事件|个事件|次|事件)(?![/每])',
+    text = re.sub(r'每(十年|年|天|日|小时)(平均)?(不到|少于|超过|约)?\s*'
+                  r'(\d+(?:\.\d+)?(?:\s*[–—~-]\s*\d+(?:\.\d+)?)?)\s*(?:次事件|个事件|次|事件)(?![/每])',
                   lambda m: (m[2] or '') + (m[3] or '') + m[4] + ' event/' + m[1], text)
     text = re.sub(
         r"\b(square|cubic)\s+(kilometers?|kilometres?|meters?|metres?)\b",
@@ -419,6 +477,35 @@ def _quantity_validation_key(text: str, quantity: Quantity) -> str:
     return years + " yr"
 
 
+# 源文的分图证据来自编号图题中明确指向图面的成对交错编号，不能把坐标、
+# 显著性字母或数学变量一律当作分图。译文可使用中文标点、连词及全角括号。
+_CAPTION_START = re.compile(r"^\s*(?:Figure|Fig\.)\s+[A-Z]?\d+(?=[\s.:])", re.I)
+_PANEL_CUE = re.compile(r"\b(?:plots?|panels?)\s*(?:\(|\b(?:appl(?:y|ies)|refers?|corresponds?)\b)", re.I)
+_PANEL_SEPARATOR = r"\s*(?:[,，、/](?:\s*(?:and\b|和|及|与))?|\band\b|和|及|与)\s*"
+_SOURCE_PANEL_LIST = re.compile(r"\(\s*([a-z](?:" + _PANEL_SEPARATOR + r"[a-z]){2,})\s*\)")
+_TARGET_PANEL_LIST = re.compile(r"(?<![A-Za-z0-9_])[a-z](?:" + _PANEL_SEPARATOR + r"[a-z])+(?![A-Za-z0-9_])")
+
+
+def figure_panel_groups(source: str) -> list[tuple[str, ...]]:
+    """取需要保留的分栏编号及原文出现次数；不据画幅位置纠正出版物的图注。"""
+    if not _CAPTION_START.match(source):
+        return []
+    confirmed = set()
+    for sentence in re.split(r"[.!?](?=\s|$)", source):
+        if not _PANEL_CUE.search(sentence):
+            continue
+        groups = [tuple(re.split(_PANEL_SEPARATOR, s)) for s in _SOURCE_PANEL_LIST.findall(sentence)]
+        if len(groups) != 2:
+            continue
+        left, right = sorted(groups)
+        alphabet = "abcdefghijklmnopqrstuvwxyz"[:2 * len(left)]
+        if left == tuple(alphabet[::2]) and right == tuple(alphabet[1::2]):
+            confirmed.update((left, right))
+    # 同一组还可能在前一句出现；先前已译出的那一次不能抵消后一句的遗漏。
+    return [group for s in _SOURCE_PANEL_LIST.findall(source)
+            if (group := tuple(re.split(_PANEL_SEPARATOR, s))) in confirmed]
+
+
 def validate_translation(
     source: str,
     target: str,
@@ -451,6 +538,17 @@ def validate_translation(
                 f"实际 {dict(target_counts[category])!r}"
             )
 
+    panel_groups = figure_panel_groups(source)
+    if panel_groups:
+        # 只规范这一项检查所看的字母，不改译文。分图也可逐字母加括号。
+        target_labels = re.sub(r"[(（]\s*([a-z])\s*[)）]", r"\1", target)
+        translated_groups = Counter(tuple(re.split(_PANEL_SEPARATOR, m[0]))
+                                    for m in _TARGET_PANEL_LIST.finditer(target_labels))
+        missing = Counter(panel_groups) - translated_groups
+        if missing:
+            labels = "、".join("(" + ", ".join(group) + ")" for group in missing.elements())
+            errors.append(f"figure_panel 图注缺少完整分图组 {labels}；保留各字母与对应对象的分组。")
+
     # 科学表达式内部的小数点和小写变量不能翻译成句号或人名。
     literal_spans = scientific_literal_spans(source, anchor_text=anchor_text)
     target_compact = re.sub(r"\s+", "", target)
@@ -463,6 +561,27 @@ def validate_translation(
     # 仅做别名/乘除幂表示归一；不换算hPa到Pa或摄氏度到K。
     quantity_source = _quantity_validation_text(source)
     quantity_target = _quantity_validation_text(target)
+    source_dates = calendar_event_ranges(quantity_source)
+    if source_dates:
+        # 按端点和出现次数对应年份，再让其余位置走原有量值合同。同一段里即使
+        # 有数值相同的真次数或物理量，也不能借用已经作为日期核销的数字。
+        remaining_dates = Counter((m["first"], m["last"]) for m in source_dates)
+        target_dates = []
+        # 明示“年”的日期优先；“2018–2019事件”这种旧稿短写本身也可指次数。
+        chinese_dates = sorted(_ZH_DATED_EVENTS.finditer(quantity_target), key=lambda m: "年" not in m[0])
+        for match in [*calendar_event_ranges(quantity_target), *chinese_dates]:
+            years = (match["first"], match["last"])
+            if (match.re is _ZH_DATED_EVENTS and match["join"] in ("和", "及")
+                    and int(years[1]) != int(years[0]) + 1):
+                continue  # 两个不相邻的年份不能代替覆盖中间年份的范围。
+            if remaining_dates[years]:
+                remaining_dates[years] -= 1
+                target_dates.append(match.span("years"))
+        for (first, last), count in remaining_dates.items():
+            if count:
+                errors.append(f"quantity 须保留事件发生的年份范围 {first}–{last}（缺 {count} 处），不可译成事件次数。")
+        quantity_source = hide_spans(quantity_source, [m.span("years") for m in source_dates])
+        quantity_target = hide_spans(quantity_target, target_dates)
     source_quantities = scientific_quantities(quantity_source)
     source_decade_keys = {_quantity_validation_key(quantity_source, q) for q in source_quantities
                           if _decade_duration(quantity_source, q)}
@@ -519,11 +638,14 @@ def validate_translation(
     target_free = hide_spans(quantity_target, target_spans)
     source_remaining = protected_counts(source_free, domain=domain)
     target_remaining = protected_counts(target_free)
-    # “每年的秒数”与“seconds per year”是同一单位关系。只在独立单位计数
-    # 时规范分母前置写法，避免把相邻数字拼成新的数值/单位对，也不改译文。
-    for remaining, text in ((source_remaining, source_free), (target_remaining, target_free)):
-        text = re.sub(r"每([年天日])的?秒数", r"秒/\g<1>", text)
-        remaining["unit"] = Counter(label for _a, _b, label in standalone_units(text))
+    source_remaining["unit"], event_year_prose = _standalone_unit_counts(source_free)
+    target_remaining["unit"], _ = _standalone_unit_counts(target_free)
+    # 旧译文有时用括注补入误识别的量纲。原文如有真实乘积（裸单位或数值配对）
+    # 仍允许保留其说明；quantity 类错误会归档旧错段并单独重译。
+    if (event_year_prose and not source_remaining["unit"]["event yr"]
+            and re.search(r"[(（]\s*event\s+yr\s*[)）]", target_free, re.I)
+            and not any(unit_label(q.unit) == "event yr" for q in source_quantities)):
+        errors.append("quantity 译文新增原文没有的量纲括注 event yr")
     # 非物理量区域仍使用既有科学标记门禁，不放宽数字、变量及公式要求。
     for category in ("number", "abbreviation", "unit"):
         missing = source_remaining[category] - target_remaining[category]

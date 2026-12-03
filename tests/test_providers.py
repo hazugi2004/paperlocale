@@ -211,6 +211,33 @@ class ProviderTest(unittest.TestCase):
         self.assertIn("逐一代回 fixed_anchor_text 检查 source 中的配对位置", retry)
         self.assertIn("只删除锚点已经提供的重复半边", retry)
 
+    def test_shared_prompt_preserves_the_order_of_anchored_when_clauses(self) -> None:
+        segments = [
+            Segment("ordered", "Groundwater affects {v0} when the simulations differ in {v1}."),
+            Segment("separate", "We estimated {v0}. When does the model predict {v1}?"),
+            Segment("following", "Results were {v0} when the water table was shallow, {v1} in intermediate cases."),
+            Segment("topic", "At time lags {v0} when the value lies outside the interval, {v1} is rejected."),
+            Segment("free", "Groundwater affects {v0} when the simulations differ in {v1}."),
+        ]
+        anchors = {"{v0}": "ΔT", "{v1}": "β"}
+        context = replace(self.context, anchor_text={segment.id: anchors for segment in segments[:-1]})
+        first = build_prompt(segments, context)
+        rows = json.loads(first.split("待翻译 JSON：\n", 1)[1])
+        pairs = [{"main_clause": "{v0}", "when_clause": "{v1}"}]
+        self.assertEqual(rows[0]["fixed_condition_anchor_pairs"], pairs)
+        self.assertTrue(all("fixed_condition_anchor_pairs" not in row for row in rows[1:]))
+        self.assertIn("先完整翻译主句，再引出带锚点的条件", first)
+
+        retry_context = replace(context, repair_feedback={"ordered": ("初稿", ("顺序失败",))})
+        retry = build_prompt(segments[:1], retry_context)
+        repaired, = json.loads(retry.split("待翻译 JSON：\n", 1)[1])
+        self.assertEqual(repaired["fixed_condition_anchor_pairs"], pairs)
+        self.assertNotIn("fixed_condition_anchor_pairs", build_prompt(segments[1:], context))
+        self.assertNotIn("fixed_condition_anchor_pairs", build_prompt(
+            segments[:1], replace(context, reference_segment_ids=frozenset({"ordered"})),
+        ))
+        self.assertNotIn("fixed_condition_anchor_pairs", build_prompt(segments[:1], replace(context, source_language="de")))
+
     def test_openai_compatible_provider_keeps_key_out_of_body(self) -> None:
         api_payload = {
             "choices": [

@@ -18,6 +18,10 @@ class LocatedError(ValueError):
         self.category = category
 
 
+class SplitCodexBatchTimeout(LocatedError):
+    """一次拆分后的子批仍逾时，外层等待器须保留断点并交还用户。"""
+
+
 def unit_location(unit: dict) -> dict:
     anchors = {'{v'+str(i)+'}': anchor['text'] for i, anchor in enumerate(unit.get('anchors', []))}
     text = unit['source']
@@ -180,6 +184,10 @@ def print_context(record: dict) -> None:
         print('错误分类：' + record['classification']['title'], file=sys.stderr)
     for warning in record.get('diagnostic_warnings', []):
         print(warning, file=sys.stderr)
+    if record.get('classification', {}).get('code') == 'service.timeout':
+        # 超时无句级归因；保留本地报告里的定位，避免将整批正文抄入控制台。
+        print(f"请求涉及 {len(record['items'])} 个定位项，详见本次错误报告。", file=sys.stderr)
+        return
     if not record['items']:
         print('原文定位：此错误没有可靠的句级定位，请查看上述文件/服务原因。', file=sys.stderr)
     for context in record.get('page_context', []):

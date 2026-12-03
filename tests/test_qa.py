@@ -15,6 +15,7 @@ from reportlab.lib.pagesizes import A4, letter
 from reportlab.pdfgen import canvas
 from pypdf import PdfReader
 
+from paperlocale.contracts import unexpected_placeholder_aliases
 from paperlocale.qa import _extract_text, _image_counts, inspect_pdf_pair
 
 
@@ -286,6 +287,25 @@ class PdfQaTest(unittest.TestCase):
             )
             self.assertTrue(any("第2页仍有内部占位符" in error for error in report["errors"]))
             self.assertTrue((root / "qa" / "comparisons" / "page-002.png").is_file())
+
+    def test_invented_placeholder_in_pdf_does_not_confuse_literal_source_text(self):
+        self.assertEqual(unexpected_placeholder_aliases(
+            '{V8_PLACEHOLDER}', '｛ｖ８＿PLACEHOLDER｝ {v8_i} {v8+1} v8_PLACEHOLDER'), [])
+        self.assertEqual(unexpected_placeholder_aliases(
+            '{v8_PLACEHOLDER}', '{{v8_PLACEHOLDER}} { v 8 _ PLACEHOLDER }'),
+            ['{v8_placeholder}'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / 'figure.png'
+            Image.new('RGB', (120, 80), 'steelblue').save(image)
+            source = root / 'source.pdf'
+            target = root / 'target.pdf'
+            _build_pdf(source, pagesize=A4, label='Source', image=image, placeholder='{v4_PLACEHOLDER}')
+            _build_pdf(target, pagesize=A4, label='Translated', image=image,
+                       placeholder='{v4_PLACEHOLDER} {v8_PLACEHOLDER}')
+            report = inspect_pdf_pair(source_pdf=source, translated_pdf=target, output_dir=root / 'qa', dpi=72)
+            self.assertEqual([e for e in report['errors'] if '占位符' in e],
+                             ["第2页仍有内部占位符：['{v8_placeholder}']"])
 
     def test_page_size_mismatch_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

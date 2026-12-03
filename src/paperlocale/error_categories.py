@@ -1,5 +1,7 @@
 """面向修复台的稳定分类。分类说明不代替原始校验原因，也不放宽内容合同。"""
 
+from subprocess import TimeoutExpired
+
 LAYOUT_CAPACITY_GUIDANCE = (
     '请保留网址、数值和单位。长网址附近可先调整标点或语序，也可在保持原意的前提下精炼译文。'
     '采用修订后会重新检查实际排版。'
@@ -10,7 +12,9 @@ RULES = {
     'preservation.readback': ('source.readback', '译文写入与回读差异', '比较应写入文本和实际回读文本；多出字符可能是另一段重叠，不能仅删除原文来消除报错。'),
     'character': ('content.character', '不可见控制字符', '查看字符码点和上下文；若源文不存在，纠正模型插入的字符；若源文也存在，先核对 PDF 字形，不能猜测科学符号。'),
     'formula': ('content.anchor', '固定公式或引用锚点', '按原文顺序保留全部 {vN} 标记；在 PDF 对照中核对其对应公式或引用，不猜测标记位置。'),
+    'restored_content unexpected placeholder': ('content.anchor', '多余占位符', '对照原文，将多余标记所在处恢复为正常译文，并保留原文已有的固定标记。'),
     'restored_content': ('content.anchor', '锚点及还原后的句子结构', '核对锚点顺序和还原后的括号；编辑失败译文时不要重复添加锚点已经包含的括号。'),
+    'figure_panel': ('content.figure_panel', '分图编号', '在相应科学对象的图注中恢复缺失的分图字母，逐组保留原文中的编号。'),
     'number': ('content.number', '数字保留', '逐项对照缺失数字和原句；核对年代、阈值、精度及正负号后修改译文。'),
     'quantity_review': ('content.quantity_review', '统计分母待核对', '比较原句影响统计范围的限定语，逐项核对这一处分母与对应数值。'),
     'quantity': ('content.quantity', '数值与单位配对', '保持数值与对应单位相邻且含义一致；单位不能串到另一处数字上，也不能自行换算。'),
@@ -66,6 +70,9 @@ def classify(error: Exception, category: str) -> dict:
         values = ('environment.missing', '文件或依赖缺失', '核对所示路径；在应用设置中重新选择 PDF、CLI 或中文字体后继续。')
     elif '获取中文字体失败' in message or '获取中文粗体字体失败' in message:
         values = ('environment.missing', '中文字体资源不可用', '检查字体资源连接，或在翻译设置选择本机的中文字体后继续。')
+    elif category == 'provider' and isinstance(error.__cause__, TimeoutExpired):
+        # CLI 的超时异常包含 --output-schema 参数；它没有交付可校验的 JSON 响应。
+        values = ('service.timeout', '模型请求超时', '已通过的译文可从断点复用。可减小请求批次，核对运行环境后再继续。')
     elif category == 'provider' or any(t in message for t in ('401', '403', '429', 'timeout', 'timed out', 'connection', '无法连接', 'api 密钥', 'api_key', 'api key', 'provider', 'codex', '模型')):
         if message.startswith('openai api http 404.'):
             values = ('service.connection', 'OpenAI 模型不可用', '核对 API 项目是否有权使用已选模型。若需更换模型，请新建运行并选择可用模型。')

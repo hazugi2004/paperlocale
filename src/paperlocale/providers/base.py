@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import Mapping
 
 from ..contracts import (
     FORMULA_RE,
+    calendar_event_ranges,
+    figure_panel_groups,
     match_glossary,
     protected_counts,
     scientific_literal_spans,
     scientific_quantities,
 )
 from ..domains import DomainPack
+
+
+# 同一句中，结果旁的固定标记在后置 when 条件里的固定标记之前。
+_WHEN_ANCHOR_PAIR = re.compile(
+    rf"({FORMULA_RE.pattern})\s*,?\s+when\b[^,.!?;{{}}]*({FORMULA_RE.pattern})", re.I
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +96,8 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
 
     if not segments:
         raise ValueError("Provider 批次不能为空")
+    english_to_chinese = (context.source_language.casefold().split("-", 1)[0] == "en"
+                          and context.target_language in {"zh", "zh-CN"})
     payload: list[dict[str, object]] = []
     for segment in segments:
         is_reference = segment.id in context.reference_segment_ids
@@ -116,6 +127,12 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
                 for surface, entry in match_glossary(segment.source, context.domain)
             ]
         anchors = context.anchor_text.get(segment.id)
+        panel_groups = figure_panel_groups(segment.source)
+        if panel_groups:
+            item["figure_panel_groups"] = panel_groups
+        dated_events = calendar_event_ranges(segment.source)
+        if dated_events:
+            item["event_calendar_years"] = [m["years"] for m in dated_events]
         item["scientific_literals"] = [segment.source[a:b] for a,b in scientific_literal_spans(segment.source, anchor_text=anchors)]
         quantities = scientific_quantities(segment.source)
         if quantities:
@@ -132,11 +149,29 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
             # 锚点字典描述各标记的原 PDF 内容。顺序和重复次数按源文实际出现位置提供。
             item['fixed_anchor_text'] = dict(anchors)
             item['fixed_anchor_order'] = FORMULA_RE.findall(segment.source)
+            if english_to_chinese and not is_reference:
+                condition_pairs = [
+                    {"main_clause": main, "when_clause": condition}
+                    for main, condition in _WHEN_ANCHOR_PAIR.findall(segment.source)
+                    if main in anchors and condition in anchors and main != condition
+                ]
+                if condition_pairs:
+                    item["fixed_condition_anchor_pairs"] = condition_pairs
         if feedback is not None:
             previous_target, errors = feedback
             item["previous_target"] = previous_target
             item["validation_errors"] = list(errors)
         payload.append(item)
+    panel_instruction = ("   逐组保留 figure_panel_groups 中的分图字母及其对应的科学对象，核对每组的最后一个字母。\n"
+                         if any("figure_panel_groups" in item for item in payload) else "")
+    date_instruction = ("   event_calendar_years 是事件发生的年份范围，保留起止年份及相应事件。\n"
+                        if any("event_calendar_years" in item for item in payload) else "")
+    condition_instruction = (
+        "   fixed_condition_anchor_pairs 标出主句和后置条件各自的锚点。"
+        "先完整翻译主句，再引出带锚点的条件，例如“……，这种情况出现在……时”。"
+        "保留各自修饰对象及原有条件强度，不得交换锚点或自行加上“只有……才……”。\n"
+        if any("fixed_condition_anchor_pairs" in item for item in payload) else ""
+    )
     reference_instruction = ""
     if context.reference_policy == "translate-titles":
         reference_instruction = """
@@ -150,6 +185,8 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
    must_preserve 中每个表面形式必须至少保留指定次数，不要省略重复图号、
    变量、单位或引文。若领域术语缺失，在 source 找到该术语对应的正文或括号释义，
    将 previous_target 该处的英文或异译改为 terminology 指定的译名，保留相关缩写与定义。
+   若只少一次缩写，只改源文使用该缩写、首稿单独用了中文指代的那一句。
+   在对应的测量对象处补明缩写，保留其他句的全部字词与固定锚点，不能把缩写补在数字或单位之后凑数。
    若锚点顺序失败，以 source 为准重写有反序的分句，改写普通连接语使顺序合规，
    维持各锚点的修饰归属，不能只搬动占位符而把限定挂到另一对象。
    若仪器被前置，按固定锚点说明用两个分句恢复被测量与仪器的顺序。
@@ -158,6 +195,7 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
    在相应的普通正文恢复缺少的半边括号，只删除锚点已经提供的重复半边。
    保留与错误无关的合格分句；修完后重新核对全段的括号与锚点顺序。
    若一个标记被重复，后续从句可用指代同一概念的词，不得再复制标记或改变对象。
+   若提示 restored_content unexpected placeholder，按原文语义翻译该处的普通文字，不得复制其它锚点。
    仍需返回完整 target，不能只返回差异或解释。
 """
     duration_instruction = (
@@ -183,13 +221,14 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
 硬性输出合同：
 1. 每个输入 ID 必须且只能返回一次，ID 原样保留。
 2. 原样、原次数、原顺序保留所有 {{vN}} 公式占位符和 <style id='N'>...</style> 标签。
+   只使用源文给出的完整占位符，不得为变量或普通指代另造 {{v8_PLACEHOLDER}} 等标记。
 3. 保留所有数字、正负号、单位、变量缩写、数据集名、URL、DOI 和引文标记。
    scientific_quantities 中数值与单位必须成对保留；允许km/千米、m/s/m s−1等
    等价表示，此规则优先于单位的表面形式要求；不得丢单位或进行单位倍率/温度换算。
    {duration_instruction}统计分母的限定语须完整翻译；例如 event-occurring summer 指发生过事件的夏季。
    如有 denominator_for_review，须保留该原文分母短语，便于复核统计口径。
    scientific_literals 中的小数点、变量及运算符必须原样保留，只允许排版空白变化。
-4. 逐句完整翻译，不得用省略号、空缺或半句话代替原文；源文自身的异常标点需保留。
+{panel_instruction}{date_instruction}{condition_instruction}4. 逐句完整翻译，不得用省略号、空缺或半句话代替原文；源文自身的异常标点需保留。
    每个输入段落输出一个连续自然段，不插入段内换行、缩进或汉字之间的空格。
    只返回符合约定结构的 JSON，不添加解释、Markdown 或原文之外的信息。
 {anchor_instruction}{reference_instruction}

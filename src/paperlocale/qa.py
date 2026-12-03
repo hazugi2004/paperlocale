@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 import pymupdf as fitz
 from PIL import Image, ImageChops, ImageDraw
 from pypdf import PdfReader
+from .contracts import unexpected_placeholder_aliases
 from .font_geometry import open_pdf_without_review_annotations, remove_review_annotations
 from .pdf_streams import content_parsing_budget, selected_content_operations
 
@@ -566,6 +567,10 @@ def inspect_pdf_pair(
                 f"{cmap_warning_count} 条解析警告"
             )
         placeholders = PLACEHOLDER_RE.findall(target_text)
+        # 正常文章没有此类词元，只有译文命中时才回读原页来排除原文自带的示例。
+        if unexpected_placeholder_aliases("", target_text):
+            source_text, _ = _extract_text(source_page)
+            placeholders.extend(unexpected_placeholder_aliases(source_text, target_text))
         if placeholders:
             errors.append(f"第{index + 1}页仍有内部占位符：{placeholders[:10]!r}")
         source_images = source_image_counts[index]

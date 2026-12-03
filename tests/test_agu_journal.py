@@ -1,4 +1,4 @@
-"""用自造 PDF 核验 Earth's Future 的刊物证据及旧版面计划兼容。"""
+"""用自造 PDF 核验期刊出版标记、页边分类及旧版面计划兼容。"""
 from pathlib import Path
 import tempfile
 import unittest
@@ -105,6 +105,43 @@ class EarthsFutureJournalTests(unittest.TestCase):
                     self.assertEqual(plan['journal']['name'], expected)
                     save_json(path, plan)
                     self.assertEqual(load_plan(source, path, paragraph=True)[0], plan)
+
+    def test_nature_geoscience_requires_its_own_imprint(self):
+        for text, expected in (
+            ('doi:10.1038/s41561-026-00001-1', 'Nature Geoscience'),
+            ('https://doi.org/10.1038/s41561-026-00001-1', 'Nature Geoscience'),
+            ('Related work in Nature Geoscience: 10.1038/s41561-026-00001-1', 'unknown'),
+            ('doi:10.1038/s415610-026-00001-1', 'unknown'),
+            ('Nature Climate Change\nRelated work in Nature Geoscience', 'Nature Climate Change'),
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                source = self.make_pdf(Path(directory), pages=(text,))
+                self.assertEqual(identify_journal(source)['name'], expected)
+
+    def test_nature_geoscience_protects_only_masthead_and_footer_in_new_plans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'article.pdf'
+            with fitz.open() as doc:
+                page = doc.new_page(width=595, height=794)
+                page.insert_text((40, 56), 'nature geoscience')
+                page.insert_text((200, 47), 'We read a study in Nature Geoscience.')
+                page.insert_text((40, 770), 'Nature Geoscience')
+                doc.save(source)
+
+            # 同一 PDF 的旧计划必须保留原来的分类，并仍可由新版逐项重算恢复。
+            for version in (1, 2, 3):
+                with self.subTest(version=version):
+                    plan = extract_layout(source, paragraph=True, journal_rules_version=version)
+                    modern = version == 3
+                    self.assertEqual(plan['journal']['name'], 'Nature Geoscience' if modern else 'unknown')
+                    kinds = {b['text']: b['kind'] for b in plan['blocks']}
+                    for label in ('nature geoscience', 'Nature Geoscience'):
+                        self.assertEqual(kinds[label], 'preserve' if modern else 'body')
+                    self.assertEqual(kinds['We read a study in Nature Geoscience.'], 'body')
+                    saved = root / 'plan.json'
+                    save_json(saved, plan)
+                    self.assertEqual(load_plan(source, saved, paragraph=True)[0], plan)
 
 
 if __name__ == "__main__":

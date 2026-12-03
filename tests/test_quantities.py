@@ -112,6 +112,16 @@ class QuantityTests(unittest.TestCase):
         self.assertTrue(validate_translation(source, correct.replace('平方米', '米')))
         self.assertTrue(validate_translation(source, correct.replace('1毫米', '1米')))
 
+    def test_mass_flow_meter_does_not_mask_length_units(self):
+        target = '各样地相距不超过1米，并用质量流量计核实流量。'
+        for instrument in ('mass flow meter', 'mass flow meters', 'mass-flow meter', 'mass\nflow meter'):
+            with self.subTest(instrument=instrument):
+                source = f'The plots were within 1 m of each other; we confirmed the flow rate with {instrument}.'
+                self.assertEqual(validate_translation(source, target), [])
+                self.assertTrue(validate_translation(source, target.replace('1米', '1')))
+        self.assertTrue(validate_translation('The count is per meter.', '计算数量。'))
+        self.assertTrue(validate_translation('The surface area is 1 square meter.', '面积为1米。'))
+
     def test_seconds_per_period_accepts_chinese_denominator_prefix(self):
         source = 'After 2 days, {v0} is the number of seconds per year and {v1} is the number of seconds per day.'
         target = '2天后，{v0}为每年的秒数，{v1}为每天的秒数。'

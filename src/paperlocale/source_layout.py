@@ -27,7 +27,7 @@ from .image_geometry import visible_image_regions
 from .safe_text import writing_rectangles, fixed_text_rectangles
 from .font_geometry import line_ink, open_source_for_editing
 from .quantities import find_quantities, standalone_units
-from .source_word_boundaries import has_word_gap, protect_subscript_labels, protect_terminal_unit, split_at_word_gaps, wrapped_binomial_tails
+from .source_word_boundaries import has_word_gap, protect_duration_subscripts, protect_subscript_labels, protect_terminal_unit, split_at_word_gaps, wrapped_binomial_tails
 from .journals import JOURNAL_RULES_VERSION
 
 CITATION = re.compile(r'\[\s*\d+(?:\s*[,;–−-]\s*\d+)*\s*\]|'
@@ -61,16 +61,19 @@ SCHEMELESS_HOST = re.compile(r'(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?=[:/?#]|$)', re
 
 
 def _citation_spans(text, revision):
-    """保留作者与年份，同时让引文后明确的解释仍可翻译。"""
+    """返回作者与年份的锁定范围，第三项标明数据限定句需释放左括号。"""
     pattern = CITATION if revision else LEGACY_CITATION
     for match in pattern.finditer(text):
-        explanation = re.search(r';\s*i\.e\.(?=[,\s])', match.group(), re.I) if revision >= 3 else None
-        if explanation:
-            # 外层括号和分号包住引文与解释，由译文统一处理；只锁定
-            # 分号前的作者与年份，保持其原字形。同行、跨行使用同一边界。
-            yield match.start() + 1, match.start() + explanation.start()
+        citation = match.group()
+        explanation = re.search(r';\s*i\.e\.(?=[,\s])', citation, re.I) if revision >= 3 else None
+        # 这两类限定说明数据实际覆盖的变量，交由译文描述。
+        qualifier = (re.search(r',\s+only\s+(?:precipitation|TXx)\s*(?=\)$)', citation, re.I)
+                     if explanation is None and revision >= 5 else None)
+        prose = explanation or qualifier
+        if prose:
+            yield match.start() + 1, match.start() + prose.start(), bool(qualifier)
         else:
-            yield match.span()
+            yield match.start(), match.end(), False
 
 
 def digest(path: Path) -> str:
@@ -84,6 +87,11 @@ def save_json(path: Path, value: dict) -> None:
 
 def _plain(text: str) -> str:
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def _numbered_appendix_title(text: str) -> bool:
+    """附录编号、分隔符和题名须在同一短行内，正文中的附录引用不构成标题。"""
+    return len(text.split()) <= 18 and bool(re.fullmatch(r'Appendix\s+[A-Z0-9]+[:.]\s+[A-Z].+', text))
 
 
 def _rect_union(chars: list) -> list[float]:
@@ -122,7 +130,8 @@ def _superscript(span, line, *, paragraph=False):
     return span['size'] < .95*size or span['origin'][1] < baseline-.2*size
 
 
-def _join_stacked_scripts(previous, following, *, compound=False, qualified_upper=False):
+def _join_stacked_scripts(previous, following, *, compound=False, qualified_upper=False,
+                          primed_duration=False, relative_duration=False, indexed_labels=False):
     """同一变量的上、下标可在两个原生行中从同一 x 起笔，后一个行还可带正文。
 
     以基字的真实基线和字号判断：上下两组小字一高一低，且都紧贴该基字右侧。
@@ -143,7 +152,25 @@ def _join_stacked_scripts(previous, following, *, compound=False, qualified_uppe
     if qualified_upper:
         left, _, right = ''.join(c['c'] for c in upper['chars']).partition(',')
         qualifiers = left.strip().isalpha() and right.strip().isalpha()
-    script_chars = bottom if qualifiers else top + bottom
+    # 异常变量的撇号与时段下标可从同一 x 起笔，如 P′ 的 90 d。
+    # 只接受单个原生撇号及完整的小字号时段标签；普通正文里的 90 d
+    # 没有同一基字、上下两条基线及横向重合，仍由正文排版。
+    duration = primed_duration and re.fullmatch(
+        r'\d+\s*(?:s|min|h|d)', ''.join(c['c'] for c in lower['chars']).strip())
+    prime = duration and len(top) == 1 and top[0]['c'] == '′'
+    # 行内变量的下标可为同一数学 span 中的索引序列，如 j,t,n 或 J,n。
+    # 小字号下标与短上标同字号、同起笔 x，逗号仅在两个索引之间。
+    # 恢复常规基线的标点和正文（如「, i.e.」）仍单独排字。
+    top_text = ''.join(c['c'] for c in top)
+    indexed = (indexed_labels and bool(top and bottom)
+               and (lower.get('flags', 0) & 2 or re.match(r'^MT(?:MI|SY)', lower['font']))
+               and re.fullmatch(r'[A-Za-z](?:,[A-Za-z]){0,2}', ''.join(c['c'] for c in lower['chars']).strip())
+               and (top_text == '′' or re.fullmatch(r'[A-Za-z]{1,3}', top_text))
+               and abs(upper['size'] - lower['size']) <= .05*upper['size']
+               and abs(top[0]['origin'][0] - bottom[0]['origin'][0]) <= .1*upper['size'])
+    script_chars = bottom if qualifiers or prime else top + bottom
+    if indexed:
+        script_chars = ([] if top_text == '′' else top) + [c for c in bottom if c['c'] != ',']
     if not top or not bottom or any(c.get('_filled_fraction') for c in top + bottom) or not all(
             c['c'].isalnum() or compound and c['c'] in '+−-' for c in script_chars):
         return False
@@ -162,6 +189,20 @@ def _join_stacked_scripts(previous, following, *, compound=False, qualified_uppe
                 break
             top = letters + top
             start -= 1
+    base_attachment_x = top[0]['origin'][0]
+    # 相对异常 f′ 的 rel 上标与时段下标纵向对齐，左侧另一个字体的
+    # 原生撇号贴近基字。分开核对两处水平距离，保留各字形自己的原始基线。
+    if ((relative_duration and duration and top_text == 'rel' or indexed and top_text.isalpha())
+            and start == len(spans)-1 and start > 0
+            and abs(top[0]['origin'][0] - bottom[0]['origin'][0]) <= .1*upper['size']):
+        preceding = spans[start-1]
+        marks = label(preceding)
+        if (len(marks) == 1 and marks[0]['c'] == '′'
+                and abs(preceding['size'] - upper['size']) <= .05*upper['size']
+                and abs(marks[0]['origin'][1] - top[0]['origin'][1]) < .2*upper['size']
+                and -.15*upper['size'] <= top[0]['origin'][0] - marks[0]['bbox'][2] <= .2*upper['size']):
+            start -= 1
+            base_attachment_x = marks[0]['origin'][0]
     if abs(top[0]['origin'][0] - bottom[0]['origin'][0]) > .4 * upper['size']:
         return False
     base_index = next((i for i in range(start-1, -1, -1) if label(spans[i])), None)
@@ -171,7 +212,7 @@ def _join_stacked_scripts(previous, following, *, compound=False, qualified_uppe
     last = label(base)[-1]
     size = base['size']
     if (not last['c'].isalnum() or max(upper['size'],lower['size']) >= .85*size
-            or not -.25*size <= top[0]['origin'][0]-last['bbox'][2] <= .4*size
+            or not -.25*size <= base_attachment_x-last['bbox'][2] <= .4*size
             or not .08*size < last['origin'][1]-top[0]['origin'][1] < .8*size
             or not .08*size < bottom[0]['origin'][1]-last['origin'][1] < .8*size):
         return False
@@ -267,6 +308,32 @@ def _schemeless_url_glyphs(block, links):
 
 def _url_letters(value):
     return re.sub(r'[\ufb00-\ufb06]', lambda m: unicodedata.normalize('NFKD', m[0]), value)
+
+
+def _explanatory_closers(text, chars):
+    """已配对的解释性括号可随译文移动；括号内的原生下标仍独立重放。"""
+    closers = set()
+    for match in re.finditer(r'\(\s*(?:i\.e\.|e\.g\.),?\s+(?P<prose>[^()]+?)\s+'
+                             r'(?P<formula>(?:[A-Z][a-z]?\d*)+\d)\)', text):
+        closing = match.end() - 1
+        if chars[match.start()]['fixed'] or chars[closing]['fixed']:
+            continue
+        # 必须有可译的普通词、已固定的化学式和真实低位数字。跨行不猜，
+        # 保留已有引文、链接、数学函数和单独用括号括起的公式。
+        if not any(not any(c['fixed'] for c in chars[m.start():m.end()])
+                   for m in re.compile(r'[A-Za-z]{3,}').finditer(text, *match.span('prose'))):
+            continue
+        start, end = match.span('formula')
+        formula = chars[start:end]
+        if not all(c['fixed'] and not c['url_evidence'] for c in formula):
+            continue
+        base = formula[0]
+        if (abs(chars[closing]['size'] - base['size']) < .02
+                and abs(chars[closing]['origin'][1] - base['origin'][1]) < .08 * base['size']
+                and any(c['c'].isdigit() and c['size'] < .85 * base['size']
+                        and c['origin'][1] > base['origin'][1] + .08 * base['size'] for c in formula)):
+            closers.add(closing)
+    return closers
 
 
 def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek_variants=True, extended_citations=True, italic_words=False, short_prose=False, ligature_prose=False, binomial_tails=False, script_geometry=False, scientific_identifiers=False, inline_fragments=False) -> list[dict]:
@@ -464,7 +531,9 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
                 for match in SCIENTIFIC_VERSION.finditer(text):
                     for char in chars[match.start():match.end()]:
                         char['fixed'] = True
-        ranges = (list(_citation_spans(text, extended_citations))
+        citations = list(_citation_spans(text, extended_citations))
+        citation_openers = {start - 1 for start, _, qualified in citations if qualified}
+        ranges = ([(start, end) for start, end, _ in citations]
                   + [m.span() for m in URL_RE.finditer(text)] + scientific_literal_spans(text))
         # 实测 (r: 0.79–0.99; p < 0.01) 曾只保留斜体 r/p，数字和
         # 运算符却被重新排字。括号内完全由短变量、数字和数学分隔符构成
@@ -538,9 +607,14 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
         # 紧贴固定公式/网址的原括号也属于该引用表达式，不能只保留里面
         # 的字符，却把原本约 3 pt 的右括号区域交给一个全角中文字形。
         # URL 跨栏尾段可仅剩 mary 等纯字母，由目标 URI 尾段匹配识别。
+        if paragraph and script_geometry >= 10 and block.get('_role', 'body') in {'body', 'caption'}:
+            # 在已有括号归属判定前补下标，(P₉₀d) 与 f₉₀d(C) 随后各成一个完整锚点。
+            protect_duration_subscripts(chars, text)
+        prose_closers = _explanatory_closers(text, chars) if paragraph and inline_fragments >= 3 else ()
         for index, char in enumerate(chars):
             direction = 1 if char['c'] == '(' else -1 if char['c'] == ')' else 0
-            if not direction:
+            # 数据限定句的括号由译文统一处理，不能因紧贴作者姓名而锁定左括号。
+            if not direction or index in prose_closers or index in citation_openers:
                 continue
             neighbor = index + direction
             while 0 <= neighbor < len(chars) and chars[neighbor]['c'].isspace():
@@ -606,7 +680,8 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
                     marks.append(mark)
                     source_chars.append({'text': mark['native_text'], 'rect': list(mark['bbox']),
                                          'origin': list(mark['origin']), 'semantic_text': '',
-                                         'accent_overlay': char['c']})
+                                         'accent_overlay': char['c'],
+                                         **({'combining_text': mark['c']} if mark['native_text'] in {'´', '˘'} else {})})
                 source_chars.append({'text': char.get('native_text', char['c']),
                                      'rect': list(char['bbox']), 'origin': list(char['origin']),
                                      **({'fraction_bar': list(char['_filled_fraction'])} if '_filled_fraction' in char else {}),
@@ -703,7 +778,7 @@ def _protect_group_citations(blocks, groups, citation_revision):
                     text += value
                     locations.extend([(sid, index, offset)] * len(value))
                 previous = part
-        fixed = {location for start, end in _citation_spans(text, citation_revision)
+        fixed = {location for start, end, _ in _citation_spans(text, citation_revision)
                  for location in locations[start:end] if location is not None}
         for sid in group:
             parts = []
@@ -1314,7 +1389,7 @@ def _confirmed_fraction_numerator(entries, denominator, drawing):
     return False
 
 
-def _short_overbar(entries, drawing):
+def _short_overbar(entries, drawing, *, scripted_functions=False):
     """用短变量的实际墨迹识别上划线，排除具备完整分子的分式。"""
     r = fitz.Rect(drawing['rect'])
     selected = [e for e in entries if r.x0-1 <= e[3].x0 and e[3].x1 <= r.x1+1
@@ -1322,9 +1397,40 @@ def _short_overbar(entries, drawing):
                 and e[3].y0 > r.y0]
     value = ''.join(e[2].get('semantic_text', e[2]['text']) for e in selected)
     label = r'(?:pH[∗*]?(?:w|Md|Mo)?|AWC(?:Md|Mo)?|[A-Za-zα-ωΑ-Ω]{1,3}[∗*]?)'
-    if (not re.fullmatch(label, value)
-            or not any(c.isupper() or 'α' <= c <= 'ω' for c in value)):
-        return None
+    context = None
+    if not (re.fullmatch(label, value) and any(c.isupper() or 'α' <= c <= 'ω' for c in value)):
+        # 气候态频率的横线覆盖整个 f_{90 d}(C)。PDF 可能把低位 d 单独
+        # 标成普通文字，须由它与数字同字号、同基线来证明它属于下标。
+        function = re.fullmatch(r'([A-Za-zα-ωΑ-Ω])(\d{1,3}d)\(([A-Za-zα-ωΑ-Ω])\)', value)
+        if not scripted_functions or not function:
+            return None
+        base = selected[0]
+        baseline, size = base[2]['origin'][1], base[4]
+        scripts = selected[1:-3]
+        # 独立展示式的分子、分母也会各有均值线，应随整式原位保护。
+        # 只接手同块同基线、紧挨可译正文的行内函数。
+        if base[0]['kind'] not in {'body', 'caption'} or not any(
+                not part['fixed'] and re.search(r'[A-Za-z]{2,}', part['text'])
+                and abs(part['baseline'] - baseline) < .15*size
+                and (-.5 <= r.x0 - part['rect'][2] < size or -.5 <= part['rect'][0] - r.x1 < size)
+                for part in base[0]['parts']):
+            return None
+        # 低位函数也可能是一个分母。线上紧贴任何独立数学字形时放弃新判定，
+        # 包括字号不同、没有恰好居中的分子；上一行的普通正文墨迹不能算分子。
+        if any(e[1]['fixed'] and r.x0 <= e[3].x0 < e[3].x1 <= r.x1
+               and 0 <= r.y0 - drawing['width']/2 - e[3].y1 < .5*size for e in entries):
+            return None
+        if (any(e[0] is not base[0] for e in selected)
+                or not all(e[1]['fixed'] and abs(e[4]-size) <= .02*size
+                           and abs(e[2]['origin'][1]-baseline) <= .04*size
+                           for e in (base, *selected[-3:]))
+                or not all(.5*size <= e[4] <= .85*size and .08*size <= e[2]['origin'][1]-baseline <= .4*size
+                           and abs(e[4]-scripts[0][4]) <= .02*size
+                           and abs(e[2]['origin'][1]-scripts[0][2]['origin'][1]) <= .04*size for e in scripts)
+                or any(a[2]['origin'][0] >= b[2]['origin'][0] or b[3].x0-a[3].x1 > .5*size
+                       for a, b in zip(selected, selected[1:]))):
+            return None
+        context = rf'\overline{{{function[1]}_{{{function[2]}}}({function[3]})}}'
     bounds = fitz.Rect(selected[0][3])
     for entry in selected[1:]:
         bounds |= entry[3]
@@ -1332,7 +1438,7 @@ def _short_overbar(entries, drawing):
         return None
     if _confirmed_fraction_numerator(entries, selected, drawing):
         return None
-    return selected, bounds
+    return selected, bounds, context
 
 
 def _preserve_vector_fractions(source, blocks, *, include_label=False, glyph_structure=False, native_inline_math=False):
@@ -1373,7 +1479,7 @@ def _preserve_vector_fractions(source, blocks, *, include_label=False, glyph_str
                         or drawing['items'][0][0] != 'l' or r.height > .01
                         or not 5 < r.width < 100 or drawing['width'] > 1):
                     continue
-                if native_inline_math and _short_overbar(entries, drawing):
+                if native_inline_math and _short_overbar(entries, drawing, scripted_functions=native_inline_math >= 6):
                     # A proven overbar is not a fraction with a chemical script
                     # on the preceding prose line. Its complete label is bound
                     # by the movable-island pass, including a lowered w.
@@ -1639,7 +1745,7 @@ def _join_math_line_fragments(blocks):
             return remaining
 
 
-def _preserve_vector_math(source, blocks, *, filled_fractions=False):
+def _preserve_vector_math(source, blocks, *, filled_fractions=False, scripted_overbars=False):
     """将可核验的行内公式连同原生笔画绑定为一个锚点。
 
     以实际原字形、笔画和相邻同基线正文判定公式边界。独立公式原位保留，
@@ -1651,7 +1757,7 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False):
     def semantic(char):
         return char.get('semantic_text', char['text'])
 
-    def detach(number, selected, drawings, ink):
+    def detach(number, selected, drawings, ink, overbar_context=None):
         selected_ids = {id(e[2]) for e in selected}
         parts = []
         template = selected[0][0]
@@ -1720,7 +1826,9 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False):
             short_bar = len(drawings) == 1 and re.fullmatch(
                 r'(?:pH[∗*]?(?:w|Md|Mo)?|AWC(?:Md|Mo)?|[A-Za-zα-ωΑ-Ω]{1,3}[∗*]?)', compact)
             # 上划线记法用于模型上下文，实际仍重放原字形和原路径。
-            if short_bar:
+            if overbar_context is not None:
+                value = overbar_context
+            elif short_bar:
                 value = r'\overline{' + compact + '}'
             anchor = {**parts[0], 'fixed': True, 'text': value, 'rect': list(bounds),
                       'chars': [c for p in parts for c in p['chars']],
@@ -1885,11 +1993,12 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False):
                 detach(number, selected, bars, bounds)
                 used.update(id(e[2]) for e in selected)
             for drawing in drawings:
-                overbar = _short_overbar([e for e in entries if id(e[2]) not in used], drawing)
+                overbar = _short_overbar([e for e in entries if id(e[2]) not in used], drawing,
+                                         scripted_functions=scripted_overbars)
                 if overbar is None:
                     continue
-                selected, bounds = overbar
-                detach(number, selected, [drawing], bounds)
+                selected, bounds, context = overbar
+                detach(number, selected, [drawing], bounds, context)
                 used.update(id(e[2]) for e in selected)
             # 分式可能是正文不等式的右操作数；只有相邻正文提供了阅读位置才移动。
             for formula in [b for b in blocks if b['page'] == number and b['kind'] == 'formula']:
@@ -1917,7 +2026,7 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False):
     return protected
 
 
-def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 9, frontmatter_after_cover: int = 4, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 4, middle_dot_names: bool = True, publisher_layout: int = 4, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 6, script_geometry: int = 7, author_details: bool = True, inline_fragments: int = 2, rotated_table_labels: bool = True, native_inline_math: int = 5, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 2, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
+def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 10, frontmatter_after_cover: int = 4, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 5, middle_dot_names: bool = True, publisher_layout: int = 4, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 8, script_geometry: int = 11, author_details: bool = True, inline_fragments: int = 3, rotated_table_labels: bool = True, native_inline_math: int = 6, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 2, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
     """收集所有可见文本块，自动分类并形成跨区域逻辑段落断点。
 
     图表矩形与书目通过源文几何提取；扫描页/旋转文字不猜测性 OCR。
@@ -2051,6 +2160,16 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                         continue
                     first_span = lines[0]['spans'][0]
                     label = first_span['text'].strip().rstrip(':.' if reading_structure >= 3 else ':')
+                    if reading_structure >= 7 and len(lines) == 1 and tuple(lines[0]['dir']) == (1, 0):
+                        # 有些期刊把附录编号和粗体标题分成同一行的多个原生跨度。
+                        # 仅从页内误识别的页眉区域放回整行，保留真正的页眉和相邻图框。
+                        rect = fitz.Rect(native['bbox'])
+                        spans = [span for span in lines[0]['spans'] if span['text'].strip()]
+                        title = _plain(''.join(span['text'] for span in lines[0]['spans']))
+                        if (50 <= rect.y0 and rect.y1 <= page.rect.height - 55 and _numbered_appendix_title(title)
+                                and all(_bold(span, paragraph=True) for span in spans)):
+                            auxiliary_reading.append(rect)
+                            continue
                     # 部分期刊用斜体标题引出列内的补充材料获取说明。标题、完整的
                     # 可用性陈述和印刷 DOI 共同区分这段正文与页边的简短栏目名。
                     if publisher_layout >= 4 and label.casefold() == 'supplement':
@@ -2109,7 +2228,8 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     restore_verified_symbols(page, raw, symbol_cache, printable_math=symbol_revision >= 3, latin_math=symbol_revision >= 4,
                                              reviewed_brackets=symbol_revision >= 5, reviewed_decimals=symbol_revision >= 6,
                                              reviewed_type1=symbol_revision >= 7, reviewed_overlays=symbol_revision >= 8,
-                                             reviewed_micro_sign=symbol_revision >= 9)
+                                             reviewed_micro_sign=symbol_revision >= 9,
+                                             reviewed_spacing_accents=symbol_revision >= 10)
             if paragraph and vector_fractions and native_inline_math >= 5:
                 from .source_fractions import mark_inline_fractions
                 mark_inline_fractions(page, raw)
@@ -2121,7 +2241,10 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     if (joined and joined[-1].get('lines') and native.get('lines') and
                             _join_stacked_scripts(joined[-1]['lines'][-1], native['lines'][0],
                                                  compound=script_geometry >= 5,
-                                                 qualified_upper=script_geometry >= 7)):
+                                                 qualified_upper=script_geometry >= 7,
+                                                 primed_duration=script_geometry >= 8,
+                                                 relative_duration=script_geometry >= 9,
+                                                 indexed_labels=script_geometry >= 11)):
                         joined[-1]['lines'].extend(native['lines'])
                         joined[-1]['bbox'] = list(fitz.Rect(joined[-1]['bbox']) | fitz.Rect(native['bbox']))
                     else:
@@ -2154,7 +2277,9 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                         old_baseline = max(s['origin'][1] for s in last['spans']) if last else 0
                         previous_text = ''.join(c['c'] for s in last['spans'] for c in s['chars']) if last else ''
                         if (vector_fractions and native_inline_math >= 4 and _join_stacked_scripts(
-                                last, line, compound=script_geometry >= 5, qualified_upper=script_geometry >= 7)
+                                last, line, compound=script_geometry >= 5, qualified_upper=script_geometry >= 7,
+                                primed_duration=script_geometry >= 8, relative_duration=script_geometry >= 9,
+                                indexed_labels=script_geometry >= 11)
                                 or last and tuple(line['dir']) == tuple(last['dir']) == (1,0)
                                 and re.search(r'[A-Za-zα-ωΑ-Ω]', previous_text)
                                 # 悬挂编号不是公式片段；保持独立，后续提取
@@ -2374,12 +2499,18 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     if not visible.is_empty:
                         rect = visible
                 identity = segment_id(json.dumps([number, list(rect), value], ensure_ascii=False))
+                # 已归入正文的整行粗体附录标题单独送译。相邻两页各有编号时，
+                # 若仍共享译段，按源框分配行宽会把前一标题的尾字排到下一页。
+                appendix_heading = (paragraph and reading_structure >= 8 and kind == 'body'
+                                    and len(block['lines']) == 1 and tuple(block['lines'][0]['dir']) == (1, 0)
+                                    and _numbered_appendix_title(value)
+                                    and all(p['bold'] for p in parts if p['text'].strip()))
                 blocks.append({'id': identity, 'page': number, 'rect': list(rect),
                                'text': value, 'parts': parts, 'kind': kind,
                                'list_start': block['_list_start'],
                                'preserve_reason': block['_reason'],
                                'italic': all(s['flags'] & 2 for l in block['lines'] for s in l['spans']),
-                               'heading': bool(paragraph and re.match(r'^[a-z]\.\s+[A-Z]', value) and
+                               'heading': bool(appendix_heading or paragraph and re.match(r'^[a-z]\.\s+[A-Z]', value) and
                                    all(s['flags'] & 2 for l in block['lines'] for s in l['spans']) or
                                    paragraph and publisher_layout and journal and journal['family'] == 'asce'
                                    and kind == 'body' and value in {'Results', 'Discussion', 'Conclusions'}),
@@ -2419,7 +2550,8 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                                    glyph_structure=fraction_structure and fraction_labels,
                                    native_inline_math=native_inline_math)
         if native_inline_math:
-            protected.extend(_preserve_vector_math(source, blocks, filled_fractions=native_inline_math >= 5))
+            protected.extend(_preserve_vector_math(source, blocks, filled_fractions=native_inline_math >= 5,
+                                                   scripted_overbars=native_inline_math >= 6))
         if native_inline_math >= 3:
             blocks = _join_math_line_fragments(blocks)
     if paragraph and formula_openers:

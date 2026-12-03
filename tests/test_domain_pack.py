@@ -17,7 +17,7 @@ class DomainPackTest(unittest.TestCase):
     def test_builtin_atmospheric_science_pack(self) -> None:
         pack = load_domain_pack("atmospheric-science")
         self.assertEqual(pack.pack_id, "atmospheric-science")
-        self.assertEqual(pack.version, "2.1.4")
+        self.assertEqual(pack.version, "2.1.6")
         self.assertEqual(len(pack.content_sha256), 64)
         self.assertGreaterEqual(len(pack.eval_cases), 5)
         for case in pack.eval_cases:
@@ -34,7 +34,7 @@ class DomainPackTest(unittest.TestCase):
         current = load_domain_pack("atmospheric-science", recorded_sha256="unknown")
         self.assertEqual((old.version, old.content_sha256), ("1.1.0", fingerprint))
         self.assertEqual(len(old.glossary), 18)
-        self.assertEqual(current.version, "2.1.4")
+        self.assertEqual(current.version, "2.1.6")
         source, target = "Potential evapotranspiration was estimated.", "估算了潜在蒸散量。"
         self.assertTrue(validate_translation(source, target, old))
         self.assertEqual(validate_translation(source, target, current), [])

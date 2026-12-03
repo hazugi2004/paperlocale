@@ -115,7 +115,7 @@ class MultilineCitationTests(unittest.TestCase):
         loaded, _ = load_plan(source, path, paragraph=True)
         self.assertEqual(loaded, old)
         current = extract_layout(source, paragraph=True)
-        self.assertEqual(current['citation_revision'], 4)
+        self.assertEqual(current['citation_revision'], 5)
         self.assertEqual(self._fixed_text(current), '(Bezak and Mikoš, 2020)')
 
     def test_explanation_after_citation_remains_translatable(self):
@@ -131,6 +131,48 @@ class MultilineCitationTests(unittest.TestCase):
         save_json(path, before)
         self.assertIn('from the soil surface', self._fixed_text(before))
         self.assertEqual(load_plan(source, path, paragraph=True)[0], before)
+
+    def test_dataset_variable_qualifiers_are_translatable_without_losing_citations(self):
+        source, plan = self._extract([
+            (40, 100, 'We use observations from GPCC version 7 (Schneider'),
+            (40, 112, 'et al., 2014, only precipitation) and compare other regional observations.'),
+            (40, 240, 'Fig. 2. Results use HadEX (Donat et al., 2013, only TXx) '
+                      'and observations (Smith et al., 2014, pp. 21–23).')])
+        current_path = source.parent / 'current.json'
+        save_json(current_path, plan)
+        reloaded, units = load_plan(source, current_path, paragraph=True)
+        self.assertEqual(reloaded, plan)
+        self._verify_source_characters(source, reloaded)
+        self.assertTrue(any(b['kind'] == 'caption' and 'only TXx' in b['text']
+                            for b in reloaded['blocks']))
+        body = next(unit for unit in units if 'only precipitation' in unit['source'])
+        caption = next(unit for unit in units if 'only TXx' in unit['source'])
+        self.assertIn('only precipitation)', body['source'])
+        self.assertIn('only TXx)', caption['source'])
+        self.assertEqual(' '.join(a['text'].strip() for a in body['anchors']),
+                         'Schneider et al., 2014')
+        self.assertEqual([a['text'] for a in caption['anchors']],
+                         ['Donat et al., 2013', '(Smith et al., 2014, pp. 21–23)'])
+        bind_inline_glyphs(source, [body, caption])
+        self.assertTrue(all(a['glyphs'] for unit in (body, caption) for a in unit['anchors']))
+        for unit, target, qualifier in (
+                (body, '使用 GPCC 第 7 版（{v0}{v1}，仅降水）和其他观测资料。', '仅降水'),
+                (caption, '图 2. 结果使用 HadEX（{v0}，仅TXx）和观测资料{v1}。', '仅TXx')):
+            placed = fit_paragraph(unit, target, fitz.Font('china-s'), None, None)
+            prose = ''.join(item['target'] for item in placed if 'inline_anchor' not in item)
+            self.assertIn(qualifier, prose)
+            native = [item['inline_anchor'] for item in placed if 'inline_anchor' in item]
+            self.assertEqual([g for a in native for g in a['glyphs']],
+                             [g for a in unit['anchors'] for g in a['glyphs']])
+
+        legacy = extract_layout(source, paragraph=True, extended_citations=4)
+        legacy_path = source.parent / 'legacy.json'
+        save_json(legacy_path, legacy)
+        reloaded_legacy, legacy_units = load_plan(source, legacy_path, paragraph=True)
+        self.assertEqual(reloaded_legacy, legacy)
+        for qualifier in ('only precipitation', 'only TXx'):
+            self.assertIn(qualifier, self._fixed_text(reloaded_legacy))
+            self.assertFalse(any(qualifier in unit['source'] for unit in legacy_units))
 
     def test_witnessed_surname_replays_both_native_halves_without_the_print_break(self):
         source, plan = self._extract([

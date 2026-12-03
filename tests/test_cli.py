@@ -93,7 +93,7 @@ class CliTest(unittest.TestCase):
         printed.assert_called_once_with(f"翻译完成，机器检查通过。译文 PDF：{output}")
 
     def test_package_version_matches_current_release(self) -> None:
-        self.assertEqual(__version__, "0.8.17")
+        self.assertEqual(__version__, "0.8.19")
 
     def test_inspect_old_cache_diagnostic_without_rewriting_checkpoint(self) -> None:
         """旧报告无需重新调用模型即可获得当前处置方法。查看不会改变诊断身份。"""

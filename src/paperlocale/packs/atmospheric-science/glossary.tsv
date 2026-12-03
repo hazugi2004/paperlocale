@@ -788,3 +788,17 @@ snow cover duration	积雪持续时间	false	研究用积雪持续时间与生�
 compound soil and atmospheric drought	土壤与大气复合干旱	false	保留 CSAD。本文用低土壤含水量和高水汽压亏缺识别事件，两项条件分别描述土壤和大气干旱。
 Shapley additive explanations	沙普利加性解释	false	保留 SHAP。作者用 TreeExplainer 分解树模型预测中各变量的贡献，解释时保留预测值与因果效应的区别。
 extreme gradient boosting	极端梯度提升	false	本文简称 XGB，用来拟合日间净生态系统生产力与林地表面呼吸；TreeExplainer 与 SHAP 用来解释已拟合模型。应保留原文缩写 XGB。
+BIOS2	BIOS2	false	保留系统名称 BIOS2。本文用多类观测约束该建模系统，模拟澳大利亚生态系统耦合的碳和水循环。
+critical soil moisture content	临界土壤含水量	false	本文用植被指数异常与分层土壤含水量的分段关系估计阈值，以表征蒸散从能量限制向水分限制的转变。
+vegetation optical depth	植被光学厚度	false	保留 VOD。本文采用卫星微波遥感的 VOD 与近红外植被反射率（NIRv）分别分析植被的干旱响应。
+maintenance respiration	维持呼吸	false	本文区分叶片和细根的维持呼吸与生长呼吸。月尺度 PsN 由 GPP 扣除前述维持呼吸得到。
+MOD17 algorithm	MOD17 算法	false	保留算法名及版本。原文用 MOD17A3 分析年度 GPP、NPP，用 MOD17A2 分析季节尺度 GPP 与净光合量 PsN。涉及卫星产品时应注明估算来源。
+Community Atmosphere Biosphere Land Exchange	Community Atmosphere Biosphere Land Exchange	false	保留正式名称及缩写 CABLE。本文为研究地下水在干旱和热浪期间对植被的影响，将 CABLE 陆面模式与地下水方案耦合。
+leaf relative uptake	叶片相对吸收比	false	保留 LRU。式（4）用 OCS 通量与 GPP 的比值乘以 CO₂ 与 OCS 的空气摩尔分数之比，表征两种气体的相对吸收。
+throughfall	穿透雨	false	本文假定总降水量的相对减少比例等于林冠下穿透雨量的相对减少比例。
+deuterium excess	氘盈余	false	保留 d-excess。本文按 δ²H − 8 × δ¹⁸O 计算，用于分析土壤水同位素的蒸发分馏。
+Evaporative Stress Index	蒸发胁迫指数	false	保留 ESI。本文基于实际蒸散量与参考蒸散量之比的标准化异常计算，解释时保留分母和标准化步骤。
+forest greenness	森林绿度	false	本文利用卫星归一化植被指数（NDVI）识别森林绿度偏低的事件，用于分析先前的气温和降水异常。
+Atmosphere-Land Exchange Inverse	大气–陆面交换反演模型	false	保留缩写 ALEXI。本文用该模型从遥感地表温度等数据估算实际蒸散通量。
+soil moisture–temperature feedback	土壤湿度–气温反馈	false	本文讨论土壤湿度与近地面气温之间的反馈如何影响中欧极端气温的预估。
+area-weighted average	面积加权平均	true	保留作为权重的网格面积及平均范围。本文第3页对TXx空间场和用于验证的观测格点资料分别在中欧区域（CEU）求面积加权平均。

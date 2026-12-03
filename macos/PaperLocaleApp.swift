@@ -224,7 +224,8 @@ private typealias RepairViewState<Value> = SwiftUI.State<Value>
             if code == "service.authentication", action("r") != nil {
                 Button("使用当前设置重试", action: job.retryDiagnostic)
             }
-        } else if code == "service.response" {
+        } else if code == "service.response" || code == "service.timeout" {
+            // 自动拆分仍超时时，用户可以在同一断点进一步缩小请求。
             Button("减小请求并继续", action: job.reduceBatchAndRetry)
                 .buttonStyle(.borderedProminent).disabled(job.maxCharacters <= 1000)
         } else if canRestartAnalysis {

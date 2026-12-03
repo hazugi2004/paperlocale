@@ -107,12 +107,12 @@ Install the exact public release with:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.17"
+python -m pip install "paperlocale[layout]==0.8.19"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
-PaperLocale 0.8.17 preserves stacked inline formulas with comma-separated superscript labels in both PDF extraction and translated output. The macOS installer uses BabelDOC 0.8.1 and PyMuPDF 1.28.2 for whole-paper layout. Legacy layout uses pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2 in a separate environment. New runs use atmospheric-science glossary 2.1.4. See the [release notes](docs/releases/v0.8.17.md) and [macOS setup instructions](macos/README.md). To install this checkout from source, use `python -m pip install ".[layout]"`.
+PaperLocale 0.8.19 preserves inline scripts and equation overbars, translates data qualifiers next to author–year citations, and distinguishes instrument names from length units. Whole-paper layout uses BabelDOC 0.8.1 and PyMuPDF 1.28.2. The macOS installer keeps legacy layout in a separate environment with pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2. New runs use atmospheric-science glossary 2.1.6. See the [release notes](docs/releases/v0.8.19.md) and [macOS setup instructions](macos/README.md). To install this checkout from source, use `python -m pip install ".[layout]"`.
 
 ## Quick start
 

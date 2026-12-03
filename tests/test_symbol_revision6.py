@@ -198,7 +198,7 @@ class SymbolRevision6Tests(unittest.TestCase):
                     checked, _ = load_plan(source, path, paragraph=True)
                     self.assertEqual(checked, plan)
             modern = extract_layout(source, paragraph=True)
-            self.assertEqual(modern['symbol_revision'], 9)
+            self.assertEqual(modern['symbol_revision'], 10)
 
     def test_type1_semantics_require_exact_outline_and_revision(self):
         with tempfile.TemporaryDirectory() as directory:

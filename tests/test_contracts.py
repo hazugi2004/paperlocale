@@ -81,6 +81,19 @@ class TranslationContractTest(unittest.TestCase):
         bad = "测量了生态系统生产力（GPP）。"
         self.assertTrue(any("领域术语" in error for error in validate_translation(source, bad, self.domain)))
 
+    def test_area_weighted_average_requires_the_area_weight(self) -> None:
+        """TXx 的空间平均须保留面积权重，即使同句图号与区域缩写均正确。"""
+        source = "We computed area-weighted averages of TXx across Central Europe (CEU, see Fig. {v0}."
+        anchors = {"{v0}": "1)"}
+        correct = "我们对中欧区域的 TXx 进行面积加权平均（CEU，见图 {v0}。"
+        for bad in (
+            "我们对中欧区域的 TXx 求平均（CEU，见图 {v0}。",
+            "根据 TXx，我们计算了中欧区域（CEU，见图 {v0} 的插图。",
+        ):
+            errors = validate_translation(source, bad, self.domain, anchor_text=anchors)
+            self.assertTrue(any("area-weighted average" in error and "面积加权平均" in error for error in errors))
+        self.assertEqual(validate_translation(source, correct, self.domain, anchor_text=anchors), [])
+
     def test_valid_scientific_translation_passes(self) -> None:
         source = "Gross primary productivity (GPP) changed by 2.5% under {v1}."
         target = "总初级生产力（GPP）在{v1}条件下变化2.5%。"
@@ -175,6 +188,45 @@ class TranslationContractTest(unittest.TestCase):
             protected_counts("10 m, 5 mm, 300 K, 20 Pa, and 5 hPa")["unit"],
             {"m": 1, "mm": 1, "K": 1, "Pa": 1, "hPa": 1},
         )
+
+    def test_event_year_in_prose_is_distinct_from_an_event_rate(self) -> None:
+        cases = (
+            ("The data show the event year of the 2003 drought.", "数据显示了2003年干旱事件的发生年份。", True),
+            ("The event years were 2003 and 2018.", "事件发生年份为2003年与2018年。", True),
+            ("The event years were 2003 and 2018.", "事件发生年份为2003年与2019年。", False),
+            ("The unit is the event year⁻¹.", "单位为次/年。", True),
+            ("The unit is the event year⁻¹.", "单位为次/日。", False),
+            ("The rate was 2 event yr−1.", "发生率为2次/年。", True),
+            ("The rate was 2 event yr−1.", "发生率为2次。", False),
+            ("The unit is the event·year.", "单位为次·年。", True),
+            ("The unit is the event·year.", "单位为年。", False),
+        )
+        for source, target, accepted in cases:
+            with self.subTest(source=source, target=target):
+                self.assertEqual(not validate_translation(source, target, self.domain), accepted)
+
+    def test_multi_year_events_do_not_require_or_justify_a_unit_annotation(self) -> None:
+        source = "The first{v0} 2 years were wetter. The droughts progressed into multi-year events."
+        anchors = {"{v0}": " ∼"}
+        target = "前{v0} 2年更湿润。干旱后来发展为多年事件。"
+        self.assertEqual(validate_translation(source, target, self.domain, anchor_text=anchors), [])
+        for annotation in ("(event yr)", "（event yr）"):
+            with self.subTest(annotation=annotation):
+                errors = validate_translation(source, target.replace("2年", "2年" + annotation),
+                                              self.domain, anchor_text=anchors)
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith("quantity "))
+        self.assertEqual(validate_translation("It was a multi‑year event.", "这是一次多年事件。"), [])
+
+    def test_product_or_rate_alongside_multi_year_events_keeps_its_units(self) -> None:
+        source = "The unit for multi-year events is event·year."
+        self.assertEqual(validate_translation(source, "多年事件的单位（event yr）。"), [])
+        self.assertTrue(validate_translation(source, "多年事件的单位为年。"))
+        amount = "The total for multi-year events was 2 event·years."
+        self.assertEqual(validate_translation(amount, "多年事件合计2次·年（event yr）。"), [])
+        rate = "The frequency of multi-year events was 2 events yr−1."
+        self.assertEqual(validate_translation(rate, "多年事件的频率为2次/年。"), [])
+        self.assertTrue(validate_translation(rate, "多年事件的频率为2次/日。"))
 
     def test_hyphenated_decade_keeps_year_without_false_negative_sign(self) -> None:
         """mid-1960s 应保护年代 1960，但连字符不是负号。"""

@@ -80,6 +80,35 @@ def has_word_gap(previous_line, next_line, *, after_exponent=False):
     return bool(re.search(r'[a-z]{2}', left_word) or re.search(r'[a-z]{2}', right_word))
 
 
+def protect_duration_subscripts(chars, text):
+    """补全行内变量的小字号时段下标，例如 P 的「90 d」。原字形和排印间距一起重放。"""
+    # 仅在可译行中接手已确认的数学基字和低位数字。独立展示公式整块保留；
+    # 正文的「90 d moving average」和下一单词的首字母不属于这个数学对象。
+    if not re.search(r'[A-Za-z]{3,}', text):
+        return
+    for mark in re.finditer(r'(?<![\w])([A-Za-zα-ωΑ-Ω])([0-9]+)( +d)(?![\w])', text):
+        base = chars[mark.start()]
+        digits = chars[mark.start(2):mark.end(2)]
+        suffix = chars[mark.start(3):mark.end()]
+        small = digits[0]
+        size = base['size']
+        if not (base['fixed'] and all(c['fixed'] for c in digits)
+                and .5*size <= small['size'] < .85*size
+                and .08*size < small['origin'][1] - base['origin'][1] < .4*size):
+            continue
+        # 数字、源空格及正体 d 要处于同一低位基线，且左右实际接续；
+        # 大间隙、回到正文基线或增大的字号都不能把后边的文字拉入锚点。
+        script = digits + suffix
+        if (any(abs(c['size'] - small['size']) > .02*small['size']
+                or abs(c['origin'][1] - small['origin'][1]) > .04*small['size'] for c in script)
+                or any(not -.2*size <= right['bbox'][0] - left['bbox'][2] <= .25*size
+                       for left, right in zip([base] + script[:-1], script))
+                or suffix[-1]['origin'][0] - digits[-1]['bbox'][2] > .35*size):
+            continue
+        for c in suffix:
+            c['fixed'] = True
+
+
 def protect_subscript_labels(chars, text, normal_size, baseline):
     """将紧接低位逗号的正体文字下标并入原变量，例如 D 的 i,ref 下标。"""
     if baseline is None:

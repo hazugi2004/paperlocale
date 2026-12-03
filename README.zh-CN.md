@@ -72,14 +72,14 @@ v0.4.0 网页桥接的操作与额度边界见
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.17"
+python -m pip install "paperlocale[layout]==0.8.19"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
 当前源码的 `layout` 依赖组用于整篇翻译。旧模式的安装方法见下方兼容环境说明。
 
-PaperLocale 0.8.17 在提取和重排正文时完整保留上标含逗号的行内变量及其上下标。macOS 安装器为整篇保版安装 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。旧任务在独立环境中使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新任务使用大气科学术语库 2.1.4。[发行说明](docs/releases/v0.8.17.md) · [macOS 安装步骤](macos/README.md)
+PaperLocale 0.8.19 保留行内公式的上下标与均值横线，让作者与年份引文旁的数据限定语参与翻译，并区分仪器名称和长度单位。整篇保版使用 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。macOS 安装器为旧模式配置独立环境，使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新任务使用大气科学术语库 2.1.6。[发行说明](docs/releases/v0.8.19.md) · [macOS 安装步骤](macos/README.md)
 
 从当前源码安装时，使用 `python -m pip install ".[layout]"`。
 

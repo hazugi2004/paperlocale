@@ -44,7 +44,9 @@ _VALUES = re.compile(rf'(?<![A-Za-z0-9_./])(?P<a>{_NUM})(?:\s*[–—~-]\s*(?P<b
 _NON_CJK_LETTER = re.compile(r'[^\W\d_\u3400-\u9fff]')
 _GWP_ABBREVIATION = re.compile(r'GWP(?![^\W\u3400-\u9fff])')
 _BARE = {'m', 'km', 'cm', 'mm', 'kg', 'Pa', 'hPa', 'kPa', 'K', '°C', '°F', '°', '%', 'ppm', 'ppb'}
-_METER_INSTRUMENT_PREFIX = re.compile(r'\b(?:gas(?:[-‐‑]|\s+)exchange|leaf\s+area)\s+$', re.I)
+_METER_INSTRUMENT_PREFIX = re.compile(
+    r'\b(?:gas(?:[-‐‑]|\s+)exchange|leaf\s+area|mass(?:[-‐‑]|\s+)flow)\s+$', re.I,
+)
 
 
 # 这里只匹配带明确图标签的子图号。裸写的 3 d 仍是三天，图号中的 3 继续走数字检查。
@@ -259,8 +261,8 @@ def standalone_units(text: str) -> list[tuple[int, int, str]]:
         if (re.fullmatch(r'second\s+(?:day|hour|year)', fragment, re.I)
                 and re.search(r'\bevery\s+$', text[:match.start()], re.I)):
             continue
-        # Gas-exchange meter 和 leaf area meter 是仪器名。只排除有
-        # 明确仪器修饰语的 meter，保留米制长度和带幂的物理单位。
+        # 气体交换仪、叶面积仪和质量流量计的 meter 指仪器。仅在有明确
+        # 仪器修饰语时排除，保留真正的米制长度和带幂的物理单位。
         if (fragment in ('meter', 'meters')
                 and _METER_INSTRUMENT_PREFIX.search(text, 0, match.start())):
             continue

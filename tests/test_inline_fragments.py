@@ -43,7 +43,7 @@ class InlineFragmentTests(unittest.TestCase):
             root = Path(directory); source = self.make_source(root)
             old = extract_layout(source, paragraph=True, inline_fragments=False)
             plan = extract_layout(source, paragraph=True)
-            self.assertEqual(plan['inline_fragment_revision'], 2)
+            self.assertEqual(plan['inline_fragment_revision'], 3)
             joined = next(b for b in plan['blocks'] if b['text'].startswith('where'))
             self.assertIn('NCDHE is the number of event days', joined['text'])
             text = self.sources(plan)

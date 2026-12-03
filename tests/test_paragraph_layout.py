@@ -484,6 +484,67 @@ class ParagraphTests(unittest.TestCase):
             self.assertEqual([b['kind'] for b in blocks],
                              ['body','body','body','body','body','preserve'])
 
+    def test_complete_bold_appendix_title_is_recovered_from_abandon_rectangle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'appendix.pdf'
+            titles = [(45, 'Appendix A:', 'Running title', 'tibo'),
+                      (125, 'Appendix B:', 'Maps of grid cells', 'tibo'),
+                      (165, 'Appendix C:', 'Example with a weaker title', 'helv'),
+                      (235, 'Appendix D:', 'Label in protected figure', 'tibo')]
+            detections = []
+            with fitz.open() as doc:
+                page = doc.new_page()
+                for y, prefix, title, font in titles:
+                    # 不同原生字体迫使 MuPDF 保留两个跨度，复现附录编号单独排印。
+                    page.insert_text((46, y), prefix + ' ', fontname='hebo', fontsize=10)
+                    x1 = 46 + fitz.get_text_length(prefix + ' ', fontname='hebo', fontsize=10)
+                    page.insert_text((x1, y), title, fontname=font, fontsize=10)
+                    detections.append({'page': 1, 'rect': [44, y - 13, 275, y + 5], 'kind': 'abandon'})
+                detections.append({'page': 1, 'rect': [42, 218, 290, 255], 'kind': 'figure'})
+                doc.save(source)
+            previous = extract_layout(source, detections, paragraph=True, reading_structure=6)
+            current = extract_layout(source, detections, paragraph=True)
+            by_text = {block['text']: block for block in current['blocks']}
+            fixed = by_text['Appendix B: Maps of grid cells']
+            self.assertEqual(current['reading_structure_revision'], 8)
+            self.assertEqual(fixed['kind'], 'body')
+            self.assertTrue(fixed['heading'])
+            previous_title = next(block for block in previous['blocks'] if block['id'] == fixed['id'])
+            self.assertEqual(previous_title['kind'], 'header-footer')
+            self.assertTrue(any(fixed['id'] in group for group in current['groups']))
+            self.assertEqual(by_text['Appendix A: Running title']['kind'], 'header-footer')
+            self.assertEqual(by_text['Appendix C: Example with a weaker title']['kind'], 'header-footer')
+            self.assertEqual(by_text['Appendix D: Label in protected figure']['kind'], 'figure')
+            self.assertFalse(any(b['heading'] for b in by_text.values() if b['kind'] != 'body'))
+
+    def test_numbered_bold_appendix_titles_keep_separate_page_frames(self):
+        titles = ['Appendix C: Maps of low-NDVI grid cells',
+                  'Appendix D: Low-NDVI events and forest disturbance']
+        prose = [('Appendix E: Relative anomalies in later years', 'helv'),
+                 ('See Appendix F: Maps of the study sites.', 'hebo'),
+                 ('Appendix G:', 'hebo')]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'adjacent-appendices.pdf'
+            with fitz.open() as doc:
+                for text in titles:
+                    page = doc.new_page()
+                    page.insert_text((46, 160), text, fontname='hebo', fontsize=10)
+                for y, (text, font) in enumerate(prose, start=3):
+                    page.insert_text((46, y * 85), text, fontname=font, fontsize=10)
+                doc.save(source)
+            old = extract_layout(source, paragraph=True, reading_structure=7)
+            path = Path(tmp) / 'old-plan.json'
+            save_json(path, old)
+            self.assertEqual(load_plan(source, path, paragraph=True)[0], old)
+            plan = extract_layout(source, paragraph=True)
+            by_text = {b['text']: b for b in plan['blocks']}
+            ids = [by_text[t]['id'] for t in titles]
+            self.assertTrue(any(g[:2] == ids for g in old['groups']))
+            self.assertTrue(all([i] in plan['groups'] for i in ids))
+            self.assertTrue(all(by_text[t]['heading'] for t in titles))
+            self.assertFalse(any(by_text[t]['heading'] for t, font in prose))
+            self.assertEqual(plan['protected_regions'], old['protected_regions'])
+
     def test_symbol_list_markers_stay_native_and_items_separate(self):
         # 用错误映射的“&”模拟出版社圆点编码。判断依据是独立符号行
         # 和悬挂几何，程序须保留源字形，不能把符号作为英文正文重排。
@@ -604,6 +665,49 @@ class ParagraphTests(unittest.TestCase):
                               fitz.Font('china-s'), None)
         first = min(p['baseline'] for p in placements)
         self.assertTrue(all(p['rect'][0] >= 58 for p in placements if p['baseline'] > first))
+
+    def test_overlapping_caption_subscript_fragments_share_one_frame(self):
+        from paperlocale.diagnostics import unit_location
+        from paperlocale.paragraph_layout import attach_frames, _writing_frames
+
+        def part(text, rect, baseline, *, fixed=False):
+            return {'text': text, 'rect': rect, 'baseline': baseline,
+                    'size': 9, 'fixed': fixed, 'bold': False}
+
+        def caption(key, rect, *parts):
+            return {'id': key, 'page': 9, 'rect': rect, 'kind': 'caption',
+                    'text': ''.join(p['text'] for p in parts), 'parts': parts}
+
+        # 模拟图注中两个下标被 PDF 抽取器拆到后框的情况。三个框属于同一
+        # 图注，后两框缩进至公式续写位置，但它们左边界仍与前框对齐。
+        first = caption('a', [46, 420, 225, 432],
+                        part('Figure 5. Evolution of ', [46, 423, 212, 432], 430),
+                        part('P′', [212, 420, 225, 432], 430, fixed=True))
+        second = caption('b', [46, 420, 548, 465],
+                         part('90d and related variables', [221, 423, 370, 436], 433.5),
+                         part('f′', [121, 453, 132, 465], 463, fixed=True))
+        third = caption('c', [46, 453, 548.002, 487],
+                        part('90d', [128, 460, 141, 468], 466.5),
+                        part('are shown in the panels.', [46, 475, 410, 487], 485))
+        # 图5两个首框的上边缘相同，图6的原生框有约0.00006 pt的小差异。
+        for top in (420, 420.00006):
+            with self.subTest(top=top):
+                units = [{'id': 'caption', 'source': 'Figure 5.', 'anchors': []}]
+                blocks = [first, {**second, 'rect': [46, top, 548, 465]}, third]
+                attach_frames(units, {'blocks': blocks, 'groups': [['a', 'b', 'c']]})
+                self.assertEqual([r['rect'] for r in unit_location(units[0])['regions']],
+                                 [b['rect'] for b in blocks])
+                frame, = _writing_frames(units[0]['frames'])
+                self.assertEqual(frame['rect'], [46, top, 548, 487])
+                self.assertEqual(frame['weight'], sum(len(b['text']) for b in blocks))
+
+        for continued in ({**second, 'page': 10}, {**second, 'kind': 'body'},
+                          {**second, 'rect': [47, 420, 548, 465]},
+                          {**second, 'parts': ({**second['parts'][0], 'baseline': 442}, second['parts'][1])}):
+            with self.subTest(continued=continued):
+                units = [{}]
+                attach_frames(units, {'blocks': [first, continued], 'groups': [['a', 'b']]})
+                self.assertEqual(len(_writing_frames(units[0]['frames'])), 2)
 
     def test_long_author_list_remains_original_before_abstract(self):
         from paperlocale.source_layout import _preserve_front_matter

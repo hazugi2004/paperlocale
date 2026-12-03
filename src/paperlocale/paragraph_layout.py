@@ -214,12 +214,32 @@ def paragraph_groups(blocks, *, section_boundaries=True, mixed_first_page=True, 
     return groups
 
 
+def _caption_wider_successor(a, b):
+    # 图 6 中第一行的源框因 PDF 浮点计算相差不到 0.001 pt。后框从同一行
+    # 左缘展开并覆盖余下图注时，采用后框，避免把这一小条差值扩为整栏。
+    return abs(a.y0 - b.y0) <= .01 and a.x1 <= b.x1 and a.y1 <= b.y1
+
+
+def _caption_continues_inline(previous, following, size):
+    """区分图注的原生同行公式续块与普通缩进、跨列或换行。"""
+    if previous['kind'] != 'caption' or following['kind'] != 'caption':
+        return False
+    a, b = fitz.Rect(previous['rect']), fitz.Rect(following['rect'])
+    tail, head = previous['parts'][-1], following['parts'][0]
+    # 行内上下标会让字符框横向轻微交叠，基线也可错开。统一同栏的可写范围时，
+    # 容许这个字形尺度的误差，要求块框重合，并且前框末端确有固定原字形。
+    return (abs(a.x0 - b.x0) <= .01 and a.y0 - .01 <= b.y0 < a.y1
+            and (a in b or b in a or _caption_wider_successor(a, b) or abs(a.x1 - b.x1) <= .01)
+            and tail['fixed'] and abs(head['baseline'] - tail['baseline']) < .5 * size
+            and abs(head['rect'][0] - tail['rect'][2]) <= .5 * size)
+
+
 def attach_frames(units, plan):
     """每个原段落片段保留一个框；同一栏连续的原生块合并，不跨图填空。"""
     blocks = {b['id']: b for b in plan['blocks']}
     for unit, ids in zip(units, plan['groups']):
         frames = []
-        for sid in ids:
+        for index, sid in enumerate(ids):
             b = blocks[sid]
             parts = b['parts']
             ordinary = [p for p in parts if not p['fixed']]
@@ -260,6 +280,10 @@ def attach_frames(units, plan):
                 last['rect'] = list(fitz.Rect(last['rect']) | rect)
                 last['weight'] += frame['weight']
             else:
+                if (overlap and last['page'] == frame['page'] and frame['indent'] >= .7 * size
+                        and last['bold'] == frame['bold'] and abs(last['size'] - size) < .1
+                        and _caption_continues_inline(blocks[ids[index - 1]], b, size)):
+                    frame['continues_caption'] = True
                 frames.append(frame)
         unit['frames'] = frames
         unit['kind'] = blocks[ids[0]]['kind']
@@ -389,6 +413,8 @@ def _bind_accent_words(chars, glyphs):
         if glyph is not None:
             if 'accent_overlay' in char:
                 glyph['accent_overlay'] = True
+                if 'combining_text' in char:
+                    glyph['combining_text'] = char['combining_text']
             else:
                 glyph['reading_width'] = round((char['rect'][2]-char['rect'][0])*1000/glyph['size'], 4)
     word_pattern = r"(?:\u0301?[^\W\d_])+(?:[’'-](?:\u0301?[^\W\d_])+)*"
@@ -396,7 +422,13 @@ def _bind_accent_words(chars, glyphs):
         members = [glyph for glyph in bound[word.start():word.end()] if glyph is not None]
         # 用原字序为整词提供 NFC 文本。若 ActualText 覆盖整段引文，部分
         # 阅读器会把英文词间空格也分配给单个绘制字形，反而在词内插空。
-        if any(glyph.get('accent_overlay') for glyph in members):
+        if any('combining_text' in glyph for glyph in members):
+            # 间距重音有原字宽。单独标为空 ActualText，基字的 ToUnicode 提供 NFC；
+            # 避免阅读器把多出的绘制部件分配到词尾，同时保留其真实轮廓和字符映射。
+            for glyph in members:
+                if glyph.get('accent_overlay'):
+                    glyph.update(actual_text='', actual_text_end=True)
+        elif any(glyph.get('accent_overlay') for glyph in members):
             members[0]['actual_text'] = ''.join(char.get('semantic_text', char['text'])
                                                 for char in chars[word.start():word.end()])
             members[-1]['actual_text_end'] = True
@@ -620,6 +652,28 @@ def wrap_citation_anchors(unit, tokens):
     return anchors, [piece for token in tokens for piece in replacements.get(token, [token])]
 
 
+def _writing_frames(source_frames):
+    """图注同行续框只在排字时合并，原定位框仍用于保存的人工修订。"""
+    frames = []
+    for frame in source_frames:
+        if not frame.get('continues_caption'):
+            frames.append(frame)
+            continue
+        prior = frames[-1]
+        a, b = fitz.Rect(prior['rect']), fitz.Rect(frame['rect'])
+        if _caption_wider_successor(a, b):
+            combined = b
+        elif a in b or b in a:
+            combined = a | b
+        else:
+            # 两个近似同宽框只取共同列宽，避免把浮点边缘差铺进相邻区域。
+            combined = fitz.Rect(max(a.x0, b.x0), min(a.y0, b.y0),
+                                 min(a.x1, b.x1), max(a.y1, b.y1))
+        frames[-1] = {**prior, 'rect': list(combined), 'weight': prior['weight'] + frame['weight'],
+                      'obstacles': prior.get('obstacles', []) + frame.get('obstacles', [])}
+    return frames
+
+
 def fit_paragraph(unit, target, font, min_size, bold_font):
     """在完整段落框中逐词元顺序排字；不分散行、不右推引文前的文字。
 
@@ -647,13 +701,13 @@ def fit_paragraph(unit, target, font, min_size, bold_font):
             anchors.append(continuation)
     # 让数据字段整体换行，保留 PDF 回读时可直接复制的完整字段名。
     tokens = re.findall(r'\{v\d+\}|' + DATA_FIELD_RE.pattern + r'|[A-Za-z0-9]+(?:[.−–/-][A-Za-z0-9]+)*|.', text)
-    anchors, tokens = wrap_citation_anchors({**unit, 'anchors': anchors}, tokens)
+    frames = _writing_frames(unit['frames'])
+    anchors, tokens = wrap_citation_anchors({**unit, 'anchors': anchors, 'frames': frames}, tokens)
     size = median(f['size'] for f in unit['frames'])
     floor = size*.8 if min_size is None else min_size
     if not 0 < floor <= size:
         raise ValueError('最小字号必须为正数且不大于原字号')
     sizes = [max(floor, size-step/10) for step in range(math.ceil((size-floor)*10)+1)]
-    frames = unit['frames']
     # 先保留按原字数比例分配的版面。只有所有允许字号均失败时，才按
     # 同一批框的真实可写容量顺序排字。引文和网址占一个词元，但可能占满一行。
     flows = (False, True) if len(frames) > 1 else (False,)
@@ -826,7 +880,8 @@ def write_inline(page, item, font_refs):
     for g in anchor['glyphs']:
         x, y = g['origin'][0]+dx, g['origin'][1]+dy
         color = tuple(g['color'])
-        text = '\u0301' if g.get('accent_overlay') else g['text']
+        # 旧计划只含锐音符。新计划在整词 ActualText 之外也为原字形写入对应的组合重音。
+        text = g.get('combining_text', '\u0301') if g.get('accent_overlay') else g['text']
         width = g.get('reading_width', 0)
         key = (g['xref'], g['name'], text, width)
         if key not in font_refs:

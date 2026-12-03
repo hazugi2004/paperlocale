@@ -225,6 +225,7 @@ class PipelineTest(unittest.TestCase):
             rejected_path = root / "rejected_translations.jsonl"
             rejected = read_jsonl(rejected_path)
             self.assertEqual([row["source"] for row in accepted], [sources[0], sources[2]])
+            self.assertTrue(all('contract_repair' not in row for row in accepted))
             self.assertEqual(rejected[0]["source"], sources[1])
             self.assertTrue(rejected[0]["errors"])
 
@@ -270,8 +271,98 @@ class PipelineTest(unittest.TestCase):
             feedback = provider.contexts[1].repair_feedback[segment_id(source)]
             self.assertEqual(feedback[0], "该值为2.0。")
             self.assertTrue(any("NDVI" in error for error in feedback[1]))
-            self.assertEqual(read_jsonl(translations)[0]["target"], "NDVI值为2.0。")
+            row, = read_jsonl(translations)
+            self.assertEqual(row["target"], "NDVI值为2.0。")
+            self.assertEqual(row["contract_repair"], "provider_retry")
             self.assertFalse((root / "rejected_translations.jsonl").exists())
+
+    def test_invented_placeholder_enters_provider_repair_with_real_anchor_unchanged(self):
+        source = 'The anomaly {v0} was stronger over forests.'
+        initial = '森林上方的异常{v0}更强，该异常记作{v0_PLACEHOLDER}。'
+        repaired = '森林上方的异常{v0}更强。'
+        sid = segment_id(source)
+        provider = _RepairingProvider(source, initial, repaired)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            segments = root / 'segments.jsonl'
+            translations = root / 'translations.jsonl'
+            write_jsonl_atomic(segments, [{'id': sid, 'source': source}])
+
+            self.assertEqual(translate_segment_file(
+                segments_path=segments, translations_path=translations, provider=provider,
+                domain=load_domain_pack('atmospheric-science'),
+                anchor_text={sid: {'{v0}': 'SDanom'}},
+            ), (0, 1))
+            self.assertEqual(len(provider.contexts), 2)
+            self.assertEqual(provider.contexts[-1].repair_feedback[sid][1],
+                             ("restored_content unexpected placeholder: ['{v0_placeholder}']",))
+            self.assertEqual(read_jsonl(translations)[0]['target'], repaired)
+
+            # 旧版缓存中的同一坏行也应先完整留档，再定向重译。
+            write_jsonl_atomic(translations, [{'id': sid, 'source': source, 'target': initial}])
+            provider = _SingleSegmentProvider({source: repaired})
+            self.assertEqual(translate_segment_file(
+                segments_path=segments, translations_path=translations, provider=provider,
+                domain=load_domain_pack('atmospheric-science'),
+                anchor_text={sid: {'{v0}': 'SDanom'}},
+            ), (0, 1))
+            self.assertEqual(provider.calls, 1)
+            rejected, = read_jsonl(root / 'quantity_cache_rejections.jsonl')
+            self.assertEqual(rejected['target'], initial)
+            self.assertEqual(read_jsonl(translations)[0]['target'], repaired)
+
+    def test_abbreviation_recovery_keeps_first_draft_anchors_and_physical_direction(self) -> None:
+        source = ('Recharge is {v0} where WTD is shallow and {v1} where WTD is deep. '
+                  'Recharge can only occur when WTD is below the column (bottom depth 4.6 m).')
+        first_sentence = '补给量分别为{v0}（WTD较浅）和{v1}（WTD较深）。'
+        condition = '只有在地下水位低于土柱底部（底界深度为4.6 m）时，含水层才能补给土柱。'
+        initial = first_sentence + condition
+        retry = ('WTD较深时补给量为{v1}，WTD较浅时为{v0}。'
+                 + condition.replace('只有在', '只有当 WTD 所对应的'))
+        expected = initial.replace('只有在', '只有在 WTD 所对应的')
+        cases = [
+            ('source-confirmed', source, initial, retry, expected),
+            ('source-confirmed-above', source.replace('below', 'above'), initial.replace('低于', '高于'),
+             retry.replace('低于', '高于'), expected.replace('低于', '高于')),
+            ('after-number', source, initial,
+             retry.replace(' WTD 所对应的', '').replace('4.6 m', '4.6 m WTD'), None),
+            ('retry-changed-direction', source, initial, retry.replace('低于', '高于'), None),
+            ('source-disagrees-on-direction', source.replace('below', 'above'), initial, retry, None),
+            ('negated-direction', source, initial.replace('低于', '不低于'), retry.replace('低于', '不低于'), None),
+            ('two-identical-quantities', source + ' Another depth was 4.6 m.', initial + '另一深度为4.6 m。',
+             retry + '另一深度为4.6 m。', None),
+            ('abbreviation-only-in-other-sentence', source.replace('Recharge is', 'WTD recharge is')
+             .replace('when WTD is below', 'when water is below'), initial, retry, None),
+            ('extra-abbreviation', source, initial, retry + 'WTD。', None),
+            ('retry-changed-result', source, initial, retry.replace('才能补给', '无法补给'), None),
+            ('missing-physical-anchor', source, initial, retry.replace('{v1}', '{v0}'), None),
+        ]
+        for name, original, first, second, accepted in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                sid = segment_id(original)
+                provider = _RepairingProvider(original, first, second)
+                write_jsonl_atomic(root / 'segments.jsonl', [{'id': sid, 'source': original}])
+                options = dict(segments_path=root / 'segments.jsonl', translations_path=root / 'translations.jsonl',
+                               provider=provider, domain=load_domain_pack('atmospheric-science'),
+                               anchor_text={sid: {'{v0}': '17 mm yr−1', '{v1}': '10 mm yr−1'}})
+                if accepted is None:
+                    with self.assertRaisesRegex(ValueError, '定向重试'):
+                        translate_segment_file(**options)
+                    row, = read_jsonl(root / 'rejected_translations.jsonl')
+                    self.assertEqual([attempt['target'] for attempt in row['attempts']], [first, second])
+                else:
+                    self.assertEqual(translate_segment_file(**options), (0, 1))
+                    row, = read_jsonl(options['translations_path'])
+                    self.assertEqual(row['target'], accepted)
+                    self.assertEqual(row['contract_repair'], 'restored_abbreviation_referent')
+                    evidence = row['normalization']
+                    self.assertEqual(set(evidence), {'kind', 'abbreviation', 'quantity', 'offset', 'inserted'})
+                    self.assertEqual(evidence['kind'], row['contract_repair'])
+                    at = evidence['offset']
+                    self.assertEqual(first[:at] + evidence['inserted'] + first[at:], accepted)
+                    self.assertEqual(translate_segment_file(**options), (1, 0))
+                self.assertEqual(len(provider.contexts), 2)
 
     def test_duplicate_anchor_closer_is_normalized_on_either_model_attempt(self) -> None:
         source = 'The test used a resistor (200{v0}.'
@@ -334,6 +425,46 @@ class PipelineTest(unittest.TestCase):
                     rejection, = read_jsonl(root / 'rejected_translations.jsonl')
                     self.assertEqual(rejection['target'], reply)
                     self.assertEqual(provider.calls, 2 if repair else 1)
+
+    def test_unpaired_appendix_citation_keeps_fixed_year_and_normal_brackets(self) -> None:
+        # 出版社在附录指引后的固定年份里留下孤立右括号，译文会自动补全括号。
+        prose = 'Area increased according to Appendix D; Rao and Lee, {v0}.'
+        target = '面积增加（附录D；Rao and Lee, {v0}。'
+        for source, reply, repair, expected, calls in (
+            (prose, target, True, '面积增加，见附录D；Rao and Lee, {v0}。', 1),
+            (prose, target.replace('（附录', '(见附录'), True, '面积增加，见附录D；Rao and Lee, {v0}。', 1),
+            (prose, target, False, None, 1),
+            (prose.replace('Appendix D', '(Appendix D'), target, True, target, 1),
+            (prose, target.replace('附录D', '附录C'), True, None, 2),
+            (prose, target.replace('Rao and Lee', 'Rao and Lin'), True, None, 2),
+            (prose + ' The sample had 40 cases.', target + '样本含41例。', True, None, 2),
+            ('The prior paragraph ends here.) ' + prose, target, True, None, 2),
+        ):
+            with self.subTest(source=source, reply=reply, repair=repair), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                segments, translations = root / 'segments.jsonl', root / 'translations.jsonl'
+                sid = segment_id(source)
+                anchors = {'{v0}': '2021a)'}
+                write_jsonl_atomic(segments, [{'id': sid, 'source': source}])
+                provider = _MappingProvider({source: reply})
+                options = dict(segments_path=segments, translations_path=translations, provider=provider,
+                               domain=load_domain_pack('atmospheric-science'), anchor_text={sid: anchors},
+                               contract_repair=repair)
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, '内容校验失败|未通过门禁'):
+                        translate_segment_file(**options)
+                    rejected, = read_jsonl(root / 'rejected_translations.jsonl')
+                    self.assertEqual(rejected['target'], reply)
+                else:
+                    self.assertEqual(translate_segment_file(**options), (0, 1))
+                    row, = read_jsonl(translations)
+                    self.assertEqual(row['target'], expected)
+                    if reply == expected:
+                        self.assertNotIn('normalization', row)
+                    else:
+                        self.assertEqual(row['normalization']['kind'], 'unpaired_appendix_citation')
+                        self.assertEqual(row['normalization']['anchor'], '{v0}')
+                self.assertEqual(provider.calls, calls)
 
     def test_duplicate_anchor_closer_does_not_rewrite_existing_rows(self) -> None:
         source = 'The test used a resistor (200{v0}.'

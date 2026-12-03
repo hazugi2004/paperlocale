@@ -36,6 +36,10 @@ def _save(path: Path, value: dict) -> None:
 def _message(error: Exception) -> str:
     # Provider 的错误可能包含 URL 参数或 Authorization；等待文件只保留诊断，
     # 不能成为凭据日志。内置密钥格式及当前明确的 API 环境变量均脱敏。
+    if isinstance(error, TimeoutExpired):
+        return f'子进程超过 {error.timeout} 秒。'
+    if isinstance(error.__cause__, TimeoutExpired) and str(error) == str(error.__cause__):
+        return f'子进程超过 {error.__cause__.timeout} 秒。'
     value = str(error)
     for name, secret in os.environ.items():
         if ('KEY' in name or 'TOKEN' in name) and len(secret) >= 8:
@@ -80,11 +84,12 @@ def print_error(error: Exception, root: Path | None = None) -> None:
 def _transient(error: Exception) -> bool:
     # 不对普通 ValueError/RuntimeError 猜测性重试：它们可能是内容校验、
     # 磁盘空间或身份校验失败。HTTP 401/403 等永久问题直接等待外部恢复。
+    from .diagnostics import SplitCodexBatchTimeout
     from .providers.qwen_mt import QwenRequestError
     seen = set()
     while id(error) not in seen:
         # 定位异常可包住 Provider 的最终错误；解包不能丢掉已耗尽的重试预算。
-        if isinstance(error, QwenRequestError):
+        if isinstance(error, (QwenRequestError, SplitCodexBatchTimeout)):
             return False
         seen.add(id(error))
         if error.__cause__ is None:

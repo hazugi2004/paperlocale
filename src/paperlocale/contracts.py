@@ -16,8 +16,10 @@ from functools import lru_cache
 from pathlib import Path
 from unicodedata import normalize
 
+from .caption_labels import caption_body, caption_label_errors, source_caption_label
 from .domains import DomainPack, GlossaryEntry
-from .quantities import Quantity, find_quantities, hide_spans, standalone_units, unit_label
+from .quantities import (Quantity, dotted_kelvin_initials, figure_references, find_quantities,
+                         hide_spans, standalone_units, unit_label)
 
 FORMULA_RE = re.compile(r"\{v\d+\}")
 STYLE_RE = re.compile(r"<style\s+id=['\"]\d+['\"]>|</style>", re.IGNORECASE)
@@ -52,6 +54,15 @@ NUMBER_RE = re.compile(
     r"\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?"
 )
 ABBREVIATION_RE = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z][A-Z0-9-]{1,})(?![A-Za-z0-9])")
+# 论文小节常把编号后的整行排成小型大写。只在这种完整标题里还原普通
+# 词的大小写，且 ON、AIR 只在能证明词义的搭配里处理。CRU、MTE、
+# CERES-EBAF 等没有被识别为普通词的名称仍受既有缩写门禁约束。
+_NUMBERED_UPPERCASE_HEADING = re.compile(r"\s*[0-9]{1,2}\)\s+[A-Z][A-Z0-9 \t\r\n&/(),.:–—-]*")
+_NUMBERED_HEADING_WORDS = re.compile(
+    r"(?<![A-Z0-9_-])(?:FEEDBACK\s+ON(?=\s+AIR\s+TEMPERATURE)|AIR\s+TEMPERATURE"
+    r"|ENERGY\s+BUDGET(?:\s+TERMS)?|LATENT\s+HEATING|DATASET|FEEDBACK|GRIDDED|PROCESSING|TEMPERATURE)"
+    r"(?![A-Z0-9_-])"
+)
 # 多段下划线字段是可直接用于数据查询的标识符，必须保留完整词元和次数。
 DATA_FIELD_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*){3,}(?![A-Za-z0-9_])")
 # 真实论文常把章节名、出版元数据和图件标签排成全大写。它们是应翻译的
@@ -71,6 +82,7 @@ TRANSLATABLE_UPPERCASE_WORDS = frozenset(
         "AUGUST",
         "AUTHOR",
         "AVAILABILITY",
+        "BACKGROUND",
         "BY",
         "CITATION",
         "CONFLICT",
@@ -85,7 +97,10 @@ TRANSLATABLE_UPPERCASE_WORDS = frozenset(
         "DEC",
         "DECEMBER",
         "DISCUSSION",
+        "DISTRIBUTION",
+        "DOWNWARD",
         "EDITED",
+        "ELEVATION",
         "ESTABLISHING",
         "EXTREMES",
         "FEB",
@@ -117,30 +132,39 @@ TRANSLATABLE_UPPERCASE_WORDS = frozenset(
         "OCTOBER",
         "OF",
         "OPEN",
+        "OPERATIONAL",
         "ORIGINAL",
         "PATTERNS",
         "PERMISSIONS",
         "PRECIPITATION",
         "PUBLICATION",
         "PUBLISHED",
+        "RADIATION",
         "RECEIVED",
         "REFERENCES",
         "RESEARCH",
         "RESULTS",
         "REVISED",
         "REVIEWED",
+        "SCIENCE",
         "SEP",
         "SEPT",
         "SEPTEMBER",
         "SILOS",
+        "SIMULATION",
+        "SOILS",
+        "SPECIFICATIONS",
         "SPATIO-TEMPORAL",
         "STATEMENT",
         "STATEMENTS",
         "SUPPLEMENTARY",
         "SUPPORTING",
+        "THE",
         "TOOLS",
         "TYPE",
         "TYPES",
+        "VALIDATION",
+        "VEGETATION",
         "VOL",
     }
 )
@@ -157,6 +181,7 @@ UNIT_RE = re.compile(
 )
 CJK_RE = re.compile(r"[\u3400-\u9fff]")
 ENGLISH_RE = re.compile(r"[A-Za-z]")
+_MIXED_PROSE_WORD = re.compile(r"(?<=[\u3400-\u9fff])[^\S\r\n]*([a-z]{3,})[^\S\r\n]*(?=[\u3400-\u9fff])")
 TRAILING_PUNCTUATION = ".,;:!?。，、；：！？"
 
 
@@ -178,7 +203,7 @@ def _clean_identifiers(values: list[str]) -> Counter[str]:
     return Counter(value.rstrip(TRAILING_PUNCTUATION) for value in values)
 
 
-def protected_counts(text: str, *, domain: DomainPack | None = None) -> dict[str, Counter[str]]:
+def protected_counts(text: str, *, domain: DomainPack | None = None, caption: bool = False) -> dict[str, Counter[str]]:
     """提取必须保留的标记及出现次数。"""
 
     # DOI 链接常在列宽边界被拆成 ``https://doi.org/ 10.x/...``；先只合并
@@ -194,15 +219,25 @@ def protected_counts(text: str, *, domain: DomainPack | None = None) -> dict[str
     # 仍可通过；原始文字、数字和其他标点检查保持不变。
     # 只拆分从词首开始的 ``andHDI`` 版面粘连。旧规则会在期刊艺术字
     # ``ChaNGE`` 内部制造不存在的 ``NGE`` 缩写。
+    abbreviation_source = caption_body(text)[0] if caption else text
+    if _NUMBERED_UPPERCASE_HEADING.fullmatch(abbreviation_source):
+        abbreviation_source = _NUMBERED_HEADING_WORDS.sub(
+            lambda match: match[0].lower(), abbreviation_source
+        )
     abbreviation_text = re.sub(
         r"(?<![A-Za-z0-9])([a-z]+)(?=[A-Z]{2})",
         r"\1 ",
-        glossary_abbreviation_text(text, domain),
+        glossary_abbreviation_text(abbreviation_source, domain),
     )
     abbreviation_text = re.sub(
         r"(?<=[A-Z0-9])-\s+(?=[A-Z0-9])",
         "-",
         abbreviation_text,
+    )
+    # 只有紧随图号的 FIG.、FIGS. 和 FIGURES 是可翻译的标签；其他缩写语境照常核验。
+    abbreviation_text = re.sub(
+        r"(?<![A-Za-z0-9])(?:FIG(?=\.\s*[A-Z]?\d)|FIGS(?=\.?\s*[A-Z]?\d)|FIGURES(?=\.?\s+[A-Z]?\d))",
+        "fig", abbreviation_text,
     )
     # SCOPE 也是真实模型名。只有处于普通并列标题的末项时，才按“范围”识别。
     abbreviation_text = re.sub(
@@ -221,6 +256,7 @@ def protected_counts(text: str, *, domain: DomainPack | None = None) -> dict[str
         for value in ABBREVIATION_RE.findall(abbreviation_text)
         if value not in abbreviation_exclusions
     )
+    kelvin_initials = dotted_kelvin_initials(text)
     return {
         "formula": Counter(FORMULA_RE.findall(text)),
         "style": Counter(STYLE_RE.findall(text)),
@@ -229,7 +265,8 @@ def protected_counts(text: str, *, domain: DomainPack | None = None) -> dict[str
         "data_field": Counter(DATA_FIELD_RE.findall(text)),
         "number": Counter(NUMBER_RE.findall(text)),
         "abbreviation": Counter(abbreviations),
-        "unit": Counter(match.group(0) for match in UNIT_RE.finditer(text)),
+        "unit": Counter(match.group(0) for match in UNIT_RE.finditer(text)
+                        if match.start() not in kelvin_initials),
     }
 
 
@@ -355,7 +392,7 @@ def _standalone_unit_counts(text: str) -> tuple[Counter[str], bool]:
     text = re.sub(r"每([年天日])的?秒数", r"秒/\g<1>", text)
     units: Counter[str] = Counter()
     event_year_prose = False
-    for start, end, label in standalone_units(text):
+    for start, end, label in standalone_units(text, exclude_dotted_initials=True):
         # 独立单位按因子排序。只有这两种带限定词的普通词组应排除；
         # 同段的 event·year 和 event yr−1 仍须分别保留乘积和频率。
         if label == "event yr":
@@ -423,6 +460,10 @@ def scientific_literal_spans(text: str, *, anchor_text: Mapping[str, str] | None
 # 无协议的 www 地址与带协议网址同样必须逐字保留；不把普通英文正文当网址。
 _VALIDATION_URL_RE = re.compile(
     r"(?:https?://|www\.)[^\s)\]}>,;，。；：！？）】》\u3400-\u9fff]+", re.IGNORECASE
+)
+_SPACED_ZH_FIGURE_PANEL = re.compile(
+    r"(?P<label>图[ \t\u00a0\u202f\u3000]*(?P<number>[A-Za-z]?\d+))"
+    r"[ \t\u00a0\u202f\u3000]+(?P<panel>[A-Za-z])(?![A-Za-z\d_])"
 )
 
 
@@ -514,12 +555,16 @@ def validate_translation(
     require_cjk: bool = True,
     confirmed_denominator: str | None = None,
     anchor_text: Mapping[str, str] | None = None,
+    caption: bool = False,
 ) -> list[str]:
     """返回全部合同错误；空列表才允许译文进入渲染阶段。"""
 
     errors: list[str] = []
     if not target.strip():
         return ["译文为空"]
+    caption = caption and source_caption_label(source) is not None
+    if caption:
+        errors.extend(caption_label_errors(source, target))
 
     # C0/C1/DEL 是控制码，不是科学符号。拒绝而不删除：字符若来自源 PDF，
     # 需要先核对源字形；若模型新添，则由重试或人工修订纠正，避免到排版才报缺字。
@@ -559,8 +604,20 @@ def validate_translation(
 
     # 数值与单位必须成对一致，不能靠交换两处单位骗过独立计数。
     # 仅做别名/乘除幂表示归一；不换算hPa到Pa或摄氏度到K。
-    quantity_source = _quantity_validation_text(source)
-    quantity_target = _quantity_validation_text(target)
+    # 图表编号已经按独立标签核对。其数字或罗马序号不能抵消正文中的量或缩写。
+    source_content = caption_body(source)[0] if caption else source
+    target_content = caption_body(target, translated=True)[0] if caption else target
+    quantity_source = _quantity_validation_text(source_content)
+    quantity_target = _quantity_validation_text(target_content)
+    if _SPACED_ZH_FIGURE_PANEL.search(quantity_target):
+        # 只在校验副本中连接原文已经证明的分图号，且译文的数字必须紧跟图标签。
+        # “图3 与 7 d”中的时长以及没有原文分图证据的单位保持原样。
+        source_panels = {panel for labels, _ in figure_references(quantity_source) for panel in labels}
+        quantity_target = _SPACED_ZH_FIGURE_PANEL.sub(
+            lambda m: m['label'] + m['panel']
+            if (m['number'] + m['panel']).lower() in source_panels else m[0],
+            quantity_target,
+        )
     source_dates = calendar_event_ranges(quantity_source)
     if source_dates:
         # 按端点和出现次数对应年份，再让其余位置走原有量值合同。同一段里即使
@@ -638,6 +695,18 @@ def validate_translation(
     target_free = hide_spans(quantity_target, target_spans)
     source_remaining = protected_counts(source_free, domain=domain)
     target_remaining = protected_counts(target_free)
+    source_figures = list(figure_references(source_free))
+    if source_figures:
+        target_figures = list(figure_references(target_free))
+        expected_panels = Counter(label for labels, _span in source_figures for label in labels)
+        actual_panels = Counter(label for labels, _span in target_figures for label in labels)
+        missing_panels = expected_panels - actual_panels
+        if missing_panels:
+            errors.append(f"figure_panel 图引用缺少分图号：{dict(missing_panels)!r}。")
+        # 分图已按编号、字母和次数逐项核对。范围展开、缩写数字不必重复，
+        # 图号也不能挪作其他数值。这里仅替换数字计数，其他科学标记照常核对。
+        source_remaining['number'] = Counter(NUMBER_RE.findall(hide_spans(source_free, [s for _, s in source_figures])))
+        target_remaining['number'] = Counter(NUMBER_RE.findall(hide_spans(target_free, [s for _, s in target_figures])))
     source_remaining["unit"], event_year_prose = _standalone_unit_counts(source_free)
     target_remaining["unit"], _ = _standalone_unit_counts(target_free)
     # 旧译文有时用括注补入误识别的量纲。原文如有真实乘积（裸单位或数值配对）
@@ -667,13 +736,27 @@ def validate_translation(
     if _clean_identifiers(bare_source) != _clean_identifiers(bare_target):
         errors.append(f"url 网址标记不一致：原文 {_clean_identifiers(bare_source)!r}；译文 {_clean_identifiers(bare_target)!r}")
     prose = _VALIDATION_URL_RE.sub("", source)
-    if require_cjk and len(ENGLISH_RE.findall(prose)) >= 40 and not CJK_RE.search(target):
-        errors.append("长正文片段缺少中文译文")
+    if require_cjk and not CJK_RE.search(target_content):
+        if _NUMBERED_UPPERCASE_HEADING.fullmatch(prose) and _NUMBERED_HEADING_WORDS.search(prose):
+            errors.append("编号小节标题缺少中文译文")
+        elif len(ENGLISH_RE.findall(prose)) >= 40:
+            errors.append("长正文片段缺少中文译文")
 
-    if domain is not None:
+    glossary_matches = match_glossary(source, domain) if domain is not None else ()
+    if require_cjk and (mixed_words := _MIXED_PROSE_WORD.findall(target_content)):
+        # 仅核对被两侧汉字直接夹住、在原文没有依据的独立小写词。
+        # 可由原生锚点、匹配词库条目或显式单位证明的英文表面形式仍可保留。
+        witnesses = [source, *(anchor_text or {}).values(), *(entry.target for _, entry in glossary_matches)]
+        supported = {word.casefold() for witness in witnesses for word in re.findall(r"[A-Za-z]+", witness)}
+        for word in dict.fromkeys(mixed_words):
+            if word not in supported and not find_quantities("1 " + word):
+                errors.append(f"mixed_prose 中文正文夹有原文未出现的英文词 {word!r}。"
+                              "请依据原文译成自然中文，并保留既有专名和公式标记。")
+
+    if glossary_matches:
         target_folded = target.casefold()
         checked_terms = set()
-        for _, entry in match_glossary(source, domain):
+        for _, entry in glossary_matches:
             if entry.required and entry.source not in checked_terms:
                 checked_terms.add(entry.source)
                 if entry.target.casefold() not in target_folded:

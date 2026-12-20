@@ -6,6 +6,45 @@ import pymupdf as fitz
 from paperlocale.source_layout import extract_layout, load_plan, save_json
 
 class ReadingStructureTests(unittest.TestCase):
+    def test_only_matching_centered_appendix_continuation_shares_title_frame(self):
+        title = 'Appendix B: Observational data sources'
+        body = 'Table B1 gives the hourly observations over the globe.'
+        for text, font, x_shift, gap, joins_title in (
+            ('for JRA-3Q', 'tibo', 0, 11.88, True),
+            ('for JRA-3Q', 'tiro', 0, 11.88, False),
+            ('for JRA-3Q', 'tibo', 22, 11.88, False),
+            ('for JRA-3Q', 'tibo', 0, 18, False),
+            ('for example.', 'tibo', 0, 11.88, False),
+            ('Appendix C: Models', 'tibo', 0, 11.88, False),
+        ):
+            with self.subTest(text=text, font=font, x_shift=x_shift, gap=gap):
+                with tempfile.TemporaryDirectory() as folder:
+                    source = Path(folder) / 'appendix.pdf'
+                    with fitz.open() as doc:
+                        page = doc.new_page()
+                        for y, line, face, dx in (
+                            (100, title, 'tibo', 0),
+                            (100 + gap, text, font, x_shift),
+                            (140, body, 'tiro', 0),
+                        ):
+                            width = fitz.get_text_length(line, fontname=face, fontsize=10)
+                            page.insert_text((300 + dx - width / 2, y), line, fontname=face, fontsize=10)
+                        doc.save(source)
+                    old = extract_layout(source, paragraph=True, reading_structure=8)
+                    current = extract_layout(source, paragraph=True)
+                    if joins_title:
+                        self.assertEqual([len(g) for g in old['groups']], [1, 1, 1])
+                        heading, continuation, following = old['groups']
+                        self.assertEqual(current['groups'], [heading + continuation, following])
+                    else:
+                        self.assertEqual(current['groups'], old['groups'])
+                    self.assertEqual(old['blocks'], current['blocks'])
+                    self.assertEqual(current['reading_structure_revision'], 10)
+                    for plan in (old, current):
+                        saved = Path(folder) / 'appendix-plan.json'
+                        save_json(saved, plan)
+                        self.assertEqual(load_plan(source, saved, paragraph=True)[0], plan)
+
     def test_supplement_availability_note_overrides_abandon_detection(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder)/'article.pdf'

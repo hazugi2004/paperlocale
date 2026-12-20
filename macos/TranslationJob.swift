@@ -17,6 +17,20 @@ enum OpenAIModelState {
     }
 }
 
+enum GeminiModelState {
+    case idle, loading, loaded(GeminiModelCatalog), failed(String)
+
+    var catalog: GeminiModelCatalog? {
+        if case .loaded(let catalog) = self { return catalog }
+        return nil
+    }
+
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+}
+
 // Swift 只管理阅读与交互。翻译、修复、质量检查和最终写入仍走同一份 PaperLocale CLI。
 @MainActor final class TranslationJob: ObservableObject {
     @Published private(set) var pdf = ""
@@ -37,8 +51,11 @@ enum OpenAIModelState {
     @Published var repairDrafts: [String: String] = [:]
     @Published var repairPage = 1
     var editingErrorID = ""
-    @Published var cli = LocalCLIInstallation.path
+    @Published var cli = LocalCLIInstallation.path {
+        didSet { if oldValue != cli { clearGeminiModels() } }
+    }
     @Published var provider = "codex-local"
+    @Published var agyBin = ""
     let codexModels = CodexModelChoice.load()
     @Published var selectedModel = "gpt-6-sol"
     @Published var baseURL = ""
@@ -54,6 +71,8 @@ enum OpenAIModelState {
     @Published private(set) var hasRememberedOpenAIKey = false
     @Published private(set) var openAIKeychainIssue: String?
     @Published private(set) var openAIModelState = OpenAIModelState.idle
+    @Published private(set) var geminiModelState = GeminiModelState.idle
+    @Published private(set) var geminiKeyFile = ""
     @Published var outputPDF = ""
     @Published var model = "gpt-6-sol"
     @Published var effort = "medium"
@@ -78,6 +97,10 @@ enum OpenAIModelState {
     private var openAIKeyChanged = false
     private var openAIModelTask: Task<Void, Never>?
     private var selectedOpenAIModel = ""
+    static let geminiKeyFilePreference = "geminiAPIKeyFile"
+    private let preferences: UserDefaults
+    private var geminiModelTask: Task<Void, Never>?
+    private var selectedGemini = (model: "", effort: "")
     private var pendingConfiguration: (layout: String, domain: String, referencePolicy: String)?
     // 保留被管道切开的 UTF-8 字符和 JSON 行，后台按读取顺序提交，结束后再加载最终清单。
     private var pending = Data()
@@ -101,8 +124,10 @@ enum OpenAIModelState {
         ["paragraph", "preserved"].contains(review?.manifest.recordedLayout ?? "")
     }
 
-    init(openAIKeyStore: any OpenAIKeyStoring = OpenAIKeychain()) {
+    init(openAIKeyStore: any OpenAIKeyStoring = OpenAIKeychain(), preferences: UserDefaults = .standard) {
         self.openAIKeyStore = openAIKeyStore
+        self.preferences = preferences
+        geminiKeyFile = preferences.string(forKey: Self.geminiKeyFilePreference) ?? ""
         if !modelChoices.contains(selectedModel) { selectedModel = "自定义" }
     }
 
@@ -289,13 +314,14 @@ enum OpenAIModelState {
         let previousService = (provider, baseURL)
         provider = recorded.provider ?? provider
         model = recorded.model ?? model
-        selectedModel = modelChoices.contains(model) ? model : "自定义"
-        effort = recorded.reasoning_effort ?? effort
+        selectedModel = provider == "gemini-api" || modelChoices.contains(model) ? model : "自定义"
+        effort = recorded.reasoning_effort ?? (["antigravity-local", "gemini-api"].contains(provider) ? "" : effort)
         baseURL = recorded.base_url ?? ""
         if provider == "openai-api" { selectedOpenAIModel = model }
         // 服务或地址变化时切换密钥。只有官方端点能读取钥匙串中这条凭据。
         if previousService != (provider, baseURL) {
             clearOpenAIModels()
+            clearGeminiModels()
             restoreServiceKey()
         }
     }
@@ -362,28 +388,37 @@ enum OpenAIModelState {
 
     var modelChoices: [String] {
         if provider == "codex-local" { return codexModels.map(\.name) + ["自定义"] }
+        if provider == "antigravity-local" { return ["gemini-4-hydrogen-medium", "自定义"] }
         if provider == "qwen-mt" { return ["qwen-mt-plus", "qwen-mt-flash", "自定义"] }
         return ["自定义"]
     }
 
     var effortChoices: [String] {
-        codexModels.first { $0.name == selectedModel }?.efforts ?? ["low", "medium", "high", "xhigh", "max"]
+        if provider == "antigravity-local" { return ["", "none", "low", "medium", "high", "xhigh", "max"] }
+        return codexModels.first { $0.name == selectedModel }?.efforts ?? ["low", "medium", "high", "xhigh", "max"]
     }
 
     func changeModel() {
         model = selectedModel == "自定义" ? "" : selectedModel
-        if !effortChoices.contains(effort) {
+        if provider == "antigravity-local" {
+            effort = ""
+        } else if !effortChoices.contains(effort) {
             effort = effortChoices.contains("medium") ? "medium" : (effortChoices.first ?? "medium")
         }
     }
 
     func changeProvider() {
         clearOpenAIModels()
+        clearGeminiModels()
         selectedModel = provider == "codex-local" && modelChoices.contains("gpt-6-sol") ? "gpt-6-sol" : modelChoices[0]
         changeModel()
         baseURL = provider == "qwen-mt" ? "https://dashscope.aliyuncs.com/compatible-mode/v1" : ""
         restoreServiceKey()
         if provider == "openai-api" { model = selectedOpenAIModel }
+        if provider == "gemini-api" {
+            effort = ""
+            loadGeminiModels(automatically: true)
+        }
         loadOpenAIModels(automatically: true)
     }
 
@@ -480,12 +515,109 @@ enum OpenAIModelState {
         selectedOpenAIModel = id
     }
 
+    var geminiModel: GeminiModelCatalog.Model? {
+        geminiModelState.catalog?.models.first { $0.id == model }
+    }
+
+    private func clearGeminiModels() {
+        geminiModelTask?.cancel()
+        geminiModelTask = nil
+        geminiModelState = .idle
+    }
+
+    func loadGeminiModels(automatically: Bool = false) {
+        guard provider == "gemini-api", !running, !hasRecordedProvider, !geminiModelState.isLoading else { return }
+        if automatically {
+            guard case .idle = geminiModelState else { return }
+        }
+        let executable = cli
+        geminiModelState = .loading
+        geminiModelTask = Task { [weak self] in
+            let result: GeminiModelState
+            do {
+                result = .loaded(try await GeminiModelCatalog.load(cli: executable))
+            } catch {
+                result = .failed(error.localizedDescription)
+            }
+            // 在途查询不能覆盖切换服务、更换 CLI 或打开已有断点后的模型。
+            guard !Task.isCancelled, let self, self.provider == "gemini-api",
+                  self.cli == executable else { return }
+            self.geminiModelTask = nil
+            self.geminiModelState = result
+            guard !self.hasRecordedProvider, let catalog = result.catalog else { return }
+            let preferred = self.selectedGemini.model.isEmpty ? self.model : self.selectedGemini.model
+            self.selectGeminiModel(catalog.models.contains(where: { $0.id == preferred }) ? preferred : catalog.defaultModel)
+        }
+    }
+
+    func selectGeminiModel(_ id: String) {
+        guard provider == "gemini-api", !hasRecordedProvider,
+              let choice = geminiModelState.catalog?.models.first(where: { $0.id == id }) else { return }
+        let previous = selectedGemini.model == id ? selectedGemini.effort : ""
+        model = id
+        selectedModel = id
+        effort = choice.reasoningEfforts.contains(previous) ? previous : ""
+        selectedGemini = (id, effort)
+    }
+
+    func selectGeminiEffort(_ value: String) {
+        guard provider == "gemini-api", !hasRecordedProvider, let geminiModel,
+              value.isEmpty || geminiModel.reasoningEfforts.contains(value) else { return }
+        effort = value
+        selectedGemini = (model, value)
+    }
+
+    var geminiKeyFileIsReadable: Bool {
+        !geminiKeyFile.isEmpty && Self.isReadableKeyFile(URL(fileURLWithPath: geminiKeyFile))
+    }
+
+    var hasGeminiEnvironmentKey: Bool {
+        let key = ProcessInfo.processInfo.environment["GEMINI_API_KEY"]
+        return key?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private static func isReadableKeyFile(_ url: URL) -> Bool {
+        guard url.isFileURL,
+              let resource = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]),
+              resource.isRegularFile == true else { return false }
+        return FileManager.default.isReadableFile(atPath: url.path)
+    }
+
+    func selectGeminiKeyFile() {
+        guard provider == "gemini-api", !running else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择 Gemini API 密钥文件"
+        panel.canChooseDirectories = false
+        panel.showsHiddenFiles = true
+        if panel.runModal() == .OK, let url = panel.url { setGeminiKeyFile(url) }
+    }
+
+    @discardableResult func setGeminiKeyFile(_ url: URL?) -> Bool {
+        guard provider == "gemini-api", !running else { return false }
+        if let url {
+            guard Self.isReadableKeyFile(url) else {
+                notice = "请选择可读取的本地 Gemini API 密钥文件。"
+                return false
+            }
+            // 偏好设置只保存可轮换的文件路径。文件内容由翻译 CLI 读取。
+            geminiKeyFile = url.standardizedFileURL.path
+            preferences.set(geminiKeyFile, forKey: Self.geminiKeyFilePreference)
+        } else {
+            geminiKeyFile = ""
+            preferences.removeObject(forKey: Self.geminiKeyFilePreference)
+        }
+        return true
+    }
+
     func selectCLI() {
         let panel = NSOpenPanel()
         panel.title = "选择 PaperLocale 可执行文件"
         panel.showsHiddenFiles = true
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url { cli = url.path }
+        if panel.runModal() == .OK, let url = panel.url {
+            cli = url.path
+            loadGeminiModels(automatically: true)
+        }
     }
 
     func saveCLIPath() { UserDefaults.standard.set(cli, forKey: LocalCLIInstallation.preferenceKey) }
@@ -628,8 +760,11 @@ enum OpenAIModelState {
             return
         }
         guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            notice = provider == "openai-api" ? "请在「翻译设置」获取并选择 OpenAI API 模型。"
-                : "请在「翻译设置」选择或填写模型。"
+            switch provider {
+            case "openai-api": notice = "请在「翻译设置」获取并选择 OpenAI API 模型。"
+            case "gemini-api": notice = "请在「翻译设置」读取并选择 Gemini API 模型。"
+            default: notice = "请在「翻译设置」选择或填写模型。"
+            }
             return
         }
         // 新任务在版面分析前检查凭据。已有断点仍走原恢复流程，包括缓存渲染。
@@ -637,7 +772,17 @@ enum OpenAIModelState {
             notice = "请在「翻译设置」输入 OpenAI API 密钥。"
             return
         }
-        if provider != "codex-local" && provider != "openai-api"
+        if provider == "gemini-api", !hasRecordedProvider {
+            guard geminiModel != nil else {
+                notice = "请在「翻译设置」读取并选择 Gemini API 模型。"
+                return
+            }
+            guard geminiKeyFile.isEmpty ? hasGeminiEnvironmentKey : geminiKeyFileIsReadable else {
+                notice = "请选择可读的 Gemini API 密钥文件，或设置启动环境中的 GEMINI_API_KEY。"
+                return
+            }
+        }
+        if TranslationOptions.usesCustomEndpoint(provider)
             && baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             notice = "请填写所选翻译服务的 API 地址。"
             return
@@ -652,7 +797,8 @@ enum OpenAIModelState {
             model: model, effort: effort, baseURL: baseURL, outputPDF: outputPDF, runQA: runQA || checkRevisedCandidate,
             layoutMode: recorded?.recordedLayout ?? pendingConfiguration?.layout ?? "paragraph",
             domain: recorded?.domain_pack?.id ?? pendingConfiguration?.domain ?? "atmospheric-science",
-            referencePolicy: recorded?.reference_policy ?? pendingConfiguration?.referencePolicy ?? "preserve").arguments
+            referencePolicy: recorded?.reference_policy ?? pendingConfiguration?.referencePolicy ?? "preserve",
+            agyBin: agyBin.trimmingCharacters(in: .whitespacesAndNewlines), geminiKeyFile: geminiKeyFile).arguments
         arguments += ["--max-characters", String(maxCharacters)]
         if !fontFile.isEmpty { arguments += ["--font-file", fontFile] }
         if !importCacheFrom.isEmpty { arguments += ["--import-cache-from", importCacheFrom] }
@@ -857,13 +1003,8 @@ enum OpenAIModelState {
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = pipe
         task.standardError = pipe
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        var environment = TranslationOptions.keyEnvironment(ProcessInfo.processInfo.environment,
-            provider: provider, key: apiKey, includeKey: includeKey)
-        // Finder 不使用终端的 PATH。可执行文件路径与参数分开传入，API 密钥只放在翻译子进程环境中。
-        environment["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
-        environment["PYTHONUNBUFFERED"] = "1"
-        task.environment = environment
+        task.environment = TranslationOptions.cliEnvironment(provider: provider, key: apiKey,
+            includeKey: includeKey, geminiKeyFile: geminiKeyFile)
         stage = title
         notice = nil
         log = title + "\n运行目录：\(runDirectory.path)\n"

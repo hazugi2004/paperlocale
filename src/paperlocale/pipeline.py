@@ -13,6 +13,7 @@ from itertools import accumulate
 from pathlib import Path
 from subprocess import TimeoutExpired
 
+from .caption_labels import project_cached_caption
 from .contracts import (
     FORMULA_RE,
     read_jsonl,
@@ -245,6 +246,7 @@ def translate_segment_file(
     contract_repair: bool = True,
     anchor_text: dict[str, dict[str, str]] | None = None,
     manually_covered: frozenset[str] = frozenset(),
+    caption_segment_ids: frozenset[str] = frozenset(),
     progress=None,
 ) -> tuple[int, int]:
     """翻译尚未通过门禁的片段，并在每批成功后原子写入断点。
@@ -282,8 +284,9 @@ def translate_segment_file(
 
     def full_errors(source, target, sid, selected_domain):
         anchors = None if anchor_text is None else anchor_text.get(sid, {})
-        return validate_translation(source, target, selected_domain, anchor_text=anchors) + restored_content_errors(
-            source, target, anchors)
+        errors = validate_translation(source, target, selected_domain, anchor_text=anchors,
+                                      caption=sid in caption_segment_ids)
+        return errors + restored_content_errors(source, target, anchors)
 
     def check_new_candidate(segment: Segment, target: str) -> tuple[dict[str, object], list[str]]:
         row: dict[str, object] = {"id": segment.id, "source": segment.source, "target": target}
@@ -338,11 +341,16 @@ def translate_segment_file(
         elif sid in reference_segment_ids:
             errors = validate_translation(source, target, None)
         else:
-            errors = full_errors(source, target, sid, domain)
+            # 旧模型回复保持原字串。只有标题身份和编号均可证实才以排字投影检验。
+            projected = project_cached_caption(source, target) if sid in caption_segment_ids else target
+            errors = full_errors(source, projected, sid, domain)
         if errors:
-            if all(error.startswith(("quantity ", "scientific_literal ", "restored_content ", "figure_panel "))
+            if all(error.startswith(("quantity ", "scientific_literal ", "restored_content ", "figure_panel ",
+                                     "mixed_prose "))
                    for error in errors):
-                quantity_rejections.append({**row, "errors": errors, "origin": "cached_quantity_validation"})
+                origin = ("cached_prose_validation" if any(error.startswith("mixed_prose ") for error in errors)
+                          else "cached_quantity_validation")
+                quantity_rejections.append({**row, "errors": errors, "origin": origin})
                 continue
             from .diagnostics import LocatedError
             raise LocatedError(f"既有译文未通过门禁：{sid}: {errors}", [{**row, "errors": errors}], 'translation')
@@ -388,6 +396,7 @@ def translate_segment_file(
         reference_policy=reference_policy,
         reference_segment_ids=frozenset(reference_segment_ids),
         anchor_text=anchor_text or {},
+        caption_segment_ids=caption_segment_ids,
     )
     provider_limit = provider.max_batch_segments
     effective_max_segments = (

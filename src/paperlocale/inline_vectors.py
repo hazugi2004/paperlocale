@@ -62,6 +62,25 @@ def _extgstate(page, name):
     return {'name': str(name), 'fields': fields}
 
 
+def _stroke_state(page, name):
+    """核验并保留印刷用的紧凑描边状态，禁止外插到其它资源形态。"""
+    if standard := _extgstate(page, name):
+        return standard
+    ref = _resource_xref(page, 'ExtGState', name)
+    required = {'Type': ('name', '/ExtGState'), 'OP': ('bool', 'false'), 'op': ('bool', 'false'),
+                'OPM': ('int', '1'), 'SA': ('bool', 'false')}
+    if ref is None or set(page.parent.xref_get_keys(ref)) != set(required) | {'SM'}:
+        return None
+    fields = {k: page.parent.xref_get_key(ref, k) for k in required}
+    smooth = page.parent.xref_get_key(ref, 'SM')
+    # 实证为黑色实线、关闭叠印、仅含这六个字段。重放同一个资源，
+    # 这里只把相同的十进制平滑度规范化，不丢弃其状态。
+    if fields != required or smooth[0] not in ('float', 'int') or Decimal(smooth[1]) != Decimal('0.02'):
+        return None
+    return {'name': name, 'fields': {**{k: list(v) for k, v in fields.items()},
+                                     'SM': ['number', '0.02']}}
+
+
 def _fill_state(page, name):
     """实心分数线可来自印刷用图形状态；必须逐字段核实且重放同一资源。"""
     standard = _extgstate(page, name)
@@ -174,7 +193,7 @@ def _records(page, data=None):
             if fill_gs is None or state['fill_gs'] not in (None, fill_gs):
                 state['fill_blocked'] = True
             state['fill_gs'], state['fill_gs_raw'] = fill_gs, raw
-            gs = _extgstate(page, args[0])
+            gs = _stroke_state(page, args[0])
             if gs is None:
                 state['blocked'] = True
             else:
@@ -382,7 +401,7 @@ def _replay(page, stroke, shift):
     gs = stroke['style'].get('extgstate')
     # 重放原资源名，不复制/覆盖目标资源；同名字段有任何差异就拒绝。
     if gs is not None and (gs['fields']['OP'] != ['bool', 'false']
-                           or (_fill_state if stroke['drawing']['type']=='f' else _extgstate)(page, gs['name']) != gs):
+                           or (_fill_state if stroke['drawing']['type']=='f' else _stroke_state)(page, gs['name']) != gs):
         raise ValueError('Inline stroke ExtGState resource is missing or changed')
     inverse = ~page.transformation_matrix
     dx, dy = map(float, shift)

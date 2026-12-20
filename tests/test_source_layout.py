@@ -366,6 +366,7 @@ class SourceLayoutTests(unittest.TestCase):
             source_page = source.new_page(width=200, height=200)
             target_page = target.new_page(width=200, height=200)
             source_page.insert_text((30, 180), 'Original footer', fontname='tiro')
+            source_page.insert_text((30, 140), 'Original body', fontname='tiro')
             target_page.insert_text((30.5, 180), 'Original footer', fontname='tiro')
             target_page.insert_text((30, 140), 'Translated body', fontname='tiro')
             clip = fitz.Rect(20, 163, 115, 191)
@@ -378,8 +379,32 @@ class SourceLayoutTests(unittest.TestCase):
             with fitz.open(stream=target.tobytes(), filetype='pdf') as output:
                 self.assertEqual(output[0].get_text().count('Original footer'), 1)
                 self.assertIn('Translated body', output[0].get_text())
+                painted = [''.join(chr(char[0]) for char in span['chars']) for span in output[0].get_texttrace()]
+                self.assertEqual(sum('Original footer' in span for span in painted), 1)
+                self.assertFalse(any('Original body' in span for span in painted))
                 self.assertEqual(source_page.get_pixmap(matrix=matrix, clip=clip, alpha=True).samples,
                                  output[0].get_pixmap(matrix=matrix, clip=clip, alpha=True).samples)
+
+    def test_crop_can_drop_entire_disjoint_form_without_reencoding_fixed_text(self):
+        from paperlocale.safe_text import _clip_native_source
+
+        with fitz.open() as original, fitz.open() as nested, fitz.open() as excerpt:
+            nested_page = nested.new_page(width=100, height=100)
+            nested_page.insert_text((10, 50), 'Outside form')
+            source = original.new_page(width=300, height=200)
+            source.show_pdf_page(fitz.Rect(0, 0, 100, 100), nested, 0)
+            source.insert_text((20, 115), 'Outside body')
+            source.insert_text((150, 100), 'Fixed bibliography')
+            area = fitz.Rect(145, 65, 280, 120)
+            # 模拟原生裁剪结果无法通过保版门禁，走保留内容流原字节的路径。
+            with patch.object(fitz.Page, 'clip_to_rect', lambda page, rect: None, create=True):
+                _clip_native_source(excerpt, source, area)
+            glyph_text = [''.join(chr(glyph[0]) for glyph in span['chars'])
+                          for span in excerpt[0].get_texttrace()]
+            self.assertEqual(glyph_text, ['Fixed bibliography'])
+            self.assertEqual(excerpt[0].get_pixmap(clip=area, dpi=288).samples,
+                             source.get_pixmap(clip=area, dpi=288).samples)
+            self.assertFalse(excerpt.get_ocgs())
 
     def test_neighbouring_block_empty_corner_does_not_cover_body(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -470,7 +495,7 @@ class SourceLayoutTests(unittest.TestCase):
                 doc.save(source)
             modern=extract_layout(source,paragraph=True)
             legacy=extract_layout(source,paragraph=True,symbol_revision=0)
-            self.assertEqual(modern['symbol_revision'],10)
+            self.assertEqual(modern['symbol_revision'],11)
             self.assertEqual(modern['blocks'][0]['kind'],'formula')
             self.assertEqual(legacy['blocks'][0]['kind'],'body')
             path=Path(tmp)/'plan.json';save_json(path,legacy)
@@ -1087,6 +1112,44 @@ class SourceLayoutTests(unittest.TestCase):
             self.assertEqual([b['kind'] for b in blocks],
                              ['body', 'preserve', 'preserve', 'body', 'body'])
 
+    def test_centered_affiliations_follow_preserved_alternating_author_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'alternating-affiliations.pdf'
+            with fitz.open() as document:
+                page = document.new_page(width=500, height=580)
+                for y, size, name, value, offset in (
+                    (85, 18, 'tibo', 'An analysis of surface conditions', 0),
+                    (122, 10, 'tibo', 'Emma HILL, Alan REED', 0),
+                    (143, 9, 'tiit', 'Example Institute, Green Bay, France', 0),
+                    (165, 10, 'tibo', 'James SHAW, Rosa KERR', 0),
+                    (186, 9, 'tiit', 'Regional Prediction Center, Lake City, France', 0),
+                    (208, 10, 'tibo', 'Rosa KERR', 0),
+                    (229, 9, 'tiit', 'Research Institute, Green Bay, France', 0),
+                    (251, 10, 'tibo', 'Alan REED', 0),
+                    (272, 9, 'tiit', 'Regional Environment Agency, Lake City, France', -40),
+                    (294, 10, 'tibo', 'Ellen LONG', 0),
+                    (315, 9, 'tiro', 'Weather Center, Spring Lake, France', 0),
+                    (337, 9, 'tiit', '(Manuscript received 12 March 2024)', 0),
+                    (360, 10, 'tibo', 'Abstract', 0),
+                    (383, 9, 'tiit', 'Regional Weather Agency, Clear Lake, France', 0),
+                ):
+                    width = fitz.Font(name).text_length(value, fontsize=size)
+                    page.insert_text(((500 - width) / 2 + offset, y), value, fontsize=size, fontname=name)
+                document.save(source)
+            old = extract_layout(source, paragraph=True, frontmatter_after_cover=4)
+            current = extract_layout(source, paragraph=True)
+            self.assertEqual(current['frontmatter_revision'], 5)
+            old_kinds = {b['text']: b['kind'] for b in old['blocks']}
+            new_kinds = {b['text']: b['kind'] for b in current['blocks']}
+            center = 'Regional Prediction Center, Lake City, France'
+            self.assertEqual(old_kinds[center], 'body')
+            self.assertEqual(new_kinds[center], 'preserve')
+            self.assertEqual({text for text, kind in new_kinds.items() if kind != old_kinds[text]}, {center})
+            for plan in (old, current):
+                record = Path(directory) / 'plan.json'
+                save_json(record, plan)
+                self.assertEqual(load_plan(source, record, paragraph=True)[0], plan)
+
     def test_only_nonadvancing_spaces_are_removed(self):
         from paperlocale.source_layout import normalize_nonadvancing_spaces
         chars = [dict(c=c, origin=(x, 100)) for c, x in [('m', 40), (' ', 45), ('a', 45),
@@ -1115,7 +1178,7 @@ class SourceLayoutTests(unittest.TestCase):
             for value in ['Jane Doe and John Smith', 'Department of Ecology, Example University']:
                 self.assertEqual(next(b for b in modern['blocks'] if b['text'] == value)['kind'], 'preserve')
                 self.assertEqual(next(b for b in old['blocks'] if b['text'] == value)['kind'], 'body')
-            self.assertEqual(modern['frontmatter_revision'], 4)
+            self.assertEqual(modern['frontmatter_revision'], 5)
             path = Path(directory) / 'plan.json'
             save_json(path, old)
             self.assertEqual(load_plan(source, path, paragraph=True)[0], old)

@@ -17,13 +17,14 @@ from pathlib import Path
 import pymupdf as fitz
 
 
+from .caption_labels import confirmed_caption_ids, project_cached_caption
 from .contracts import CJK_RE, read_jsonl, write_jsonl_atomic, validate_translation
 from .providers import Segment, TranslationContext
 from .pipeline import translate_segment_file, restored_content_errors
 from .manual_revision import occurrence_id, revision_errors
 from .safe_text import (safe_erase_rectangles, prepare_source_layer, restore_changed_isolated_regions,
                         page_pixels, region_pixels, fixed_text_rectangles, fixed_characters,
-                        restore_default_color_spaces, verify_fixed_ink)
+                        restore_default_color_spaces, verify_fixed_ink, verify_adjacent_text_erasure)
 from .source_layout import (digest, extract_layout, fit_unit, load_plan, save_json,
                             verify_unchanged, anchor_errors)
 from .workflow import (load_manifest, save_manifest, _verify_source_pdf,
@@ -37,7 +38,8 @@ def _render_model_target(text: str) -> str:
     """中文段落自然断行，清除模型在中文字符间插入的不可见断词符。"""
     # 字体不必为中文断词提示补字。只投影自动译文用于排字的副本，
     # 保留原模型响应、原 PDF 锚点、人工修订及其他 Unicode 格式字符。
-    return re.sub(r'(?<=[\u3400-\u9fff，。；：！？（）《》])\u200b+(?=[\u3400-\u9fff，。；：！？（）《》])', '', text)
+    chinese = r'\u3400-\u9fff，。、；：！？（）《》“”'
+    return re.sub(rf'(?<=[{chinese}])\u200b+(?=[{chinese}])', '', text)
 
 
 def _heading_without_source_echo(unit, block, target, domain, *, outlined=False):
@@ -166,6 +168,8 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
 
     if plan.get('journal'):
         print('期刊：'+plan['journal']['name']+'；识别依据：'+plan['journal']['evidence'], flush=True)
+    caption_ids = (confirmed_caption_ids(units, source_language=domain.source_language,
+                                        target_language=domain.target_language) if domain else frozenset())
     locations = []
     revisions = manifest.get('manual_revisions', {})
     remaining_revisions = set(revisions)
@@ -180,8 +184,10 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
             remaining_revisions.remove(revision_id)
             # 明确保留原文时仍保留修订供回退追溯，但不校验或写入已跳过的译文。
             if unit['id'] not in skipped_ids:
+                # 已确认的历史人工译文按原合约恢复，不能用新标签规则改写人工决定。
                 errors = revision_errors(unit['source'], revision['target'], domain, location['anchors'],
-                                         revision.get('confirmed_denominator'))
+                                         revision.get('confirmed_denominator'),
+                                         caption=unit['id'] in caption_ids and revision.get('caption_label_revision') == 1)
                 if errors:
                     raise LocatedError('人工修订须重新确认。', [{**location, 'target': revision['target'],
                                          'manual_revision': revision_id, 'validation_source': unit['source'],
@@ -214,16 +220,20 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         if not paragraph:
             raise ValueError('缓存导入只支持段落模式')
         from .cache_handoff import import_cache
-        import_cache(import_cache_from, root, plan, units, domain)
+        import_cache(import_cache_from, root, plan, units, domain, caption_ids=caption_ids)
     editable = [part for unit in units for slot in unit['slots'] for part in slot]
+    editable.extend(part for unit in units for part in unit.get('source_edits', []))
     protected = list(plan['protected_regions'])
     # 显式跳过保留原字符及原坐标，不用中文字体重新排英文，也不留下空洞。
     protected.extend(p for u in skipped_units for slot in u['slots'] for p in slot)
     protected.extend(p for u in skipped_units for p in u['anchors'])
+    protected.extend(p for u in skipped_units for p in u.get('source_edits', []))
     translated_kinds = {'body', 'caption'} if paragraph else {'body'}
     for block in plan['blocks']:
         if block['kind'] in translated_kinds:
             continue
+        if 'drop_cap' in block:
+            protected.append(block['drop_cap'])
         if block.get('preserve_reason') == '用户选择跳过，保留原文':
             # 按既有文本 run 分别保护：URL 内未知字符不得使同块普通正文
             # 丧失原字形核验。未知 run 仍按完整字框逐像素比较，不丢弃字符。
@@ -236,7 +246,7 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         from .safe_text import separate_caption_edges
         protected = separate_caption_edges(source, protected, plan['blocks'],
                                            journal_family=(plan.get('journal') or {}).get('family'))
-        from .paragraph_layout import bind_inline_glyphs
+        from .paragraph_layout import attach_paragraph_obstacles, bind_inline_glyphs
         bind_inline_glyphs(source, units)
         # 逻辑网址可跨多行，只删除各原字符片段所在区域，不清空跨行外接框。
         editable.extend(fragment for unit in units for part in unit['anchors']
@@ -246,16 +256,14 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         from .font_geometry import source_anchor_ink_rectangles
         obstacles, font_cache = {}, {}
         with open_source_pdf(source) as original:
+            page_bounds = {page.number + 1: page.rect for page in original}
             for region in protected:
                 chars = fixed_characters(region)
                 boxes = source_anchor_ink_rectangles(original[region['page']-1], chars, font_cache) if chars else None
                 boxes = boxes or fixed_text_rectangles(region)
                 obstacles.setdefault(region['page'], []).extend(
                     list(fitz.Rect(b.x0-.5, b.y0-.5, b.x1+.5, b.y1+.5)) for b in map(fitz.Rect, boxes))
-        for unit in units:
-            for frame in unit['frames']:
-                frame['obstacles'] = [b for b in obstacles.get(frame['page'], [])
-                                      if fitz.Rect(b).intersects(fitz.Rect(frame['rect']))]
+        attach_paragraph_obstacles(units, obstacles, page_bounds)
     else:
         protected.extend(part for unit in units for part in unit['anchors'])
     # 删除范围与排字范围分开：先证明可逐字删除，再请求翻译，避免已知
@@ -289,7 +297,16 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         # 以源操作数和图形状态唯一定位填充横线；原件仍单独参与最终核验。
         with open_source_pdf(source) as original:
             source_layer, stroke_removal = remove_strokes(original.tobytes(), filled_anchors)
-    reference_bytes = prepare_source_layer(source_layer, editable, protected, erase_regions)
+    local_tables = {unit['frames'][0]['page']: unit['local_rotation']['table_rect'] for unit in units
+                    if 'local_rotation' in unit}
+    reference_bytes = prepare_source_layer(source_layer, editable, protected, erase_regions,
+                                           captions=plan['blocks'] if paragraph else (),
+                                           local_tables=local_tables)
+    filled_tables = []
+    if any('background_rect' in unit.get('local_rotation', {}) for unit in units):
+        from .rotated_caption import verify_filled_table_captions
+        with open_source_pdf(source) as original, fitz.open(stream=reference_bytes, filetype='pdf') as reference:
+            filled_tables = verify_filled_table_captions(original, reference, units)
     if line_anchors:
         reference_bytes, removed_lines = remove_strokes(reference_bytes, line_anchors)
         stroke_removal.extend(removed_lines)
@@ -300,6 +317,9 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                  'translation_checked': False, 'final_pixels_checked': False}
     if paragraph:
         preflight['checks'].append('canonical_source_pixels')
+    if filled_tables:
+        preflight['filled_rotated_table_pages'] = filled_tables
+        preflight['checks'].append('filled_rotated_table_pixels')
     if caption_space is not None:
         preflight['checks'].append('rotated_caption_original_pixels')
         preflight['rotated_captions'] = caption_space.records()
@@ -325,12 +345,14 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
     # 修复台使用与实际流水线相同的领域合同和锚点，不从错误文案猜校验配置。
     save_json(root / 'repair_context.json', {'source_sha256': manifest['source_sha256'],
               'layout_plan_sha256': plan_hash, 'domain': domain.pack_id,
-              'domain_sha256': domain.content_sha256, 'anchors': anchor_text})
+              'domain_sha256': domain.content_sha256, 'anchors': anchor_text,
+              **({'caption_segment_ids': sorted(caption_ids & unique.keys())} if caption_ids else {})})
     model_ids = {unit['id'] for unit in units if '_manual_revision' not in unit}
     translate_segment_file(segments_path=segments, translations_path=translations,
                            provider=provider, domain=domain, contract_repair=contract_repair,
                            max_segments=max_segments, max_characters=max_characters, anchor_text=anchor_text,
                            manually_covered=frozenset(set(unique) - model_ids),
+                           caption_segment_ids=frozenset(caption_ids & unique.keys()),
                            progress=lambda done, total: emit_progress("翻译片段", .15+.55*done/max(1,total), done, total))
     targets = {row['id']: row['target'] for row in read_jsonl(translations)} if translations.exists() else {}
     if model_ids - targets.keys() or targets.keys() - unique.keys():
@@ -341,7 +363,10 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
             return revisions[revision_id]['target']
         if '_heading_without_echo' in unit:
             return unit['_heading_without_echo']
-        return _render_model_target(targets[unit['id']])
+        target = targets[unit['id']]
+        if unit['id'] in caption_ids:
+            target = project_cached_caption(unit['source'], target)
+        return _render_model_target(target)
     # 普通翻译可能在固定公式/引用之间过长。仅对溢出的逻辑段落自动请求
     # 同一模型进行一次等义精炼，仍验证科学合同和真实字体宽度，不缩短科学事实。
     full_font = fitz.Font(fontfile=str(font_file))
@@ -428,7 +453,8 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
             feedback = (reason, '完整翻译原文并保留全部科学事实、数字、术语和占位符顺序。'
                         '固定锚点已经包含的括号不得重复补写，保持代回锚点后的括号结构。')
         context = TranslationContext(source_language=domain.source_language, target_language=domain.target_language,
-                                     domain=domain, repair_feedback={sid: (targets[sid], feedback)}, anchor_text=anchor_text)
+                                     domain=domain, repair_feedback={sid: (targets[sid], feedback)}, anchor_text=anchor_text,
+                                     caption_segment_ids=caption_ids)
         previous = refinements.get(sid)
         if previous is not None:
             # 已取得的模型答复即使未放得下也保存。恢复时先用同一答复重测
@@ -449,8 +475,10 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                                 'anchor_text': anchor_text.get(sid, {}), 'provider': provider.provenance()}
             save_json(refinement_path, refinements)
         anchors = anchor_text.get(sid, {})
-        errors = validate_translation(unit['source'], refined, domain, anchor_text=anchors)
-        errors += restored_content_errors(unit['source'], refined, anchors)
+        caption = sid in caption_ids
+        projected = project_cached_caption(unit['source'], refined) if previous is not None and caption else refined
+        errors = validate_translation(unit['source'], projected, domain, anchor_text=anchors, caption=caption)
+        errors += restored_content_errors(unit['source'], projected, anchors)
         if errors and 'repair' not in refinements[sid]:
             # 实测等义精炼会漏掉 ERA5，或重复锚点里原有的右括号。将明确
             # 门禁错误反馈给同一 Provider 一次。原答复和纠正答复分别落盘；
@@ -464,13 +492,14 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                 raise ValueError('版面精炼纠正返回了错误的段落 ID')
             refinements[sid]['repair'] = {'before': refined, 'after': results[0].target, 'errors': errors}
             refined = results[0].target
+            projected = refined
             save_json(refinement_path, refinements)
-            errors = validate_translation(unit['source'], refined, domain, anchor_text=anchors)
+            errors = validate_translation(unit['source'], refined, domain, anchor_text=anchors, caption=caption)
             errors += restored_content_errors(unit['source'], refined, anchors)
         if errors:
             raise LocatedError('自动版面精炼未通过科学内容校验：' + str(errors), [{**unit_location(unit), 'validation_source': unit['source'],
                                'target': refined, 'errors': errors}], 'translation')
-        render_refined = _render_model_target(refined)
+        render_refined = _render_model_target(projected)
         extend_default_fonts(render_refined)
         for occurrence in units:
             if occurrence['id'] == sid and '_manual_revision' not in occurrence:
@@ -542,7 +571,8 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                         item['target'], fontname='PLPreservedBold' if bold else 'PLPreserved',
                         font_xref=bold_xref if bold else font_xref,
                         font=bold_font if bold else font, fontsize=size,
-                        aliases=bold_aliases if bold else font_aliases, font_refs=unicode_fonts)
+                        aliases=bold_aliases if bold else font_aliases, font_refs=unicode_fonts,
+                        from_upright=item.get('from_upright'))
             document.save(temporary, garbage=0, deflate=True)
         # 以序列化后重新打开的 PDF 为核验对象。MuPDF 编辑中间态与落盘后
         # 的图片插值可能不同，不能对中间态的差异过早重放整张图。
@@ -556,9 +586,12 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                     page = document.reload_page(page)
                     color_space_restorations.append(number)
                     restored = True
-                restored |= restore_changed_isolated_regions(page, original[number - 1],
-                              [p for p in editable if p['page'] == number],
-                              [p for p in protected if p['page'] == number])
+                if number not in local_tables:
+                    # 裁切整页 Form 仍可能向 PDF 提取器暴露已擦除的旋转表题和脚注。
+                    # 这些页面已做原生表体精度核验，成品直接走原来的像素门禁。
+                    restored |= restore_changed_isolated_regions(page, original[number - 1],
+                                  [p for p in editable if p['page'] == number],
+                                  [p for p in protected if p['page'] == number])
                 # 删除引擎还可能清理面积为零的填充路径。复用现有源矢量身份
                 # 比较和原生重放函数，在候选发布前补回；不能靠画面相同忽略对象减少。
                 missing = _missing_source_vector_drawings(original[number - 1], page)
@@ -599,7 +632,17 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
         from .vector_precision import restore_vector_precision
         precision_evidence = restore_vector_precision(source, temporary,
             protected_regions=plan['protected_regions'])
+        from .protected_unicode import restore_protected_type1_unicode
+        protected_unicode = restore_protected_type1_unicode(source, temporary, plan) if paragraph else []
         writing_regions = editable + ([frame for u in units for frame in u['frames']] if paragraph else [])
+        # 宽帽重试只放行实际新增的墨迹。原位置精确到被移动的锚点，
+        # 新位置精确到单行已通过排版的词元，周围像素和保护区照常核验。
+        for item in placements:
+            if not item.get('native_hat_retry'):
+                continue
+            writing_regions.append({'page': item['page'], 'rect': item['rect']})
+            if anchor := item.get('inline_anchor'):
+                writing_regions.append({'page': anchor['page'], 'rect': anchor['ink']})
         evidence = (verify_unchanged(source, temporary, writing_regions, expected_links=expected_links)
                     if caption_space is None else {})
         from .source_watermarks import verify_backgrounds
@@ -609,7 +652,10 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
             from .paragraph_layout import verify_inline
             evidence['inline_checks'] = verify_inline(temporary, placements)
         checked_ink, ink_evidence = verify_fixed_ink(source, temporary, reference_bytes, protected, editable)
-        with open_source_pdf(source) as original, fitz.open(temporary) as written:
+        with open_source_pdf(source) as original, fitz.open(temporary) as written, \
+                fitz.open(stream=reference_bytes, filetype='pdf') as reference:
+            if filled_tables:
+                evidence['filled_rotated_table_pages'] = verify_filled_table_captions(original, written, units)
             # 保护区域不享有正文掩膜边缘的抗锯齿容差，包括上标、公式与表格文字。
             pixels = {}
             for region_number, region in enumerate(protected):
@@ -631,6 +677,10 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                         x = original[index].get_pixmap(clip=clip, matrix=fitz.Matrix(4, 4), alpha=False)
                         y = written[index].get_pixmap(clip=clip, matrix=fitz.Matrix(4, 4), alpha=False)
                         equal &= (x.width, x.height, x.samples) == (y.width, y.height, y.samples)
+                elif not equal:
+                    equal = verify_adjacent_text_erasure(source, original[index], reference[index],
+                                                         written[index], region, editable,
+                                                         captions=plan['blocks'] if paragraph else ())
                 if not equal:
                     # 原文与坐标放入结构化证据，供 CLI/App 单独展示，避免整段
                     # repr（含软连字符转义）挤进错误标题。此类检查不提供跳过门禁。
@@ -651,7 +701,8 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                     # 图文复杂的整篇论文产生大量无用解码及内存占用。
                     raw = written[item['page'] - 1].get_text('rawdict',
                           flags=fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES)
-                    page_chars[item['page']] = [{**c, 'font': span['font']} for block in raw['blocks'] for line in block.get('lines', [])
+                    page_chars[item['page']] = [{**c, 'font': span['font'], 'dir': tuple(line['dir'])}
+                                               for block in raw['blocks'] for line in block.get('lines', [])
                                                for span in line['spans'] for c in span['chars']]
                 if paragraph:
                     # 句号等墨迹很小，其字体字框中心可能落在墨迹框外。
@@ -662,10 +713,13 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                     # 原始行内字形以墨迹边界定位，其字形原点可能略伸入
                     # 中文的进宽区间；用实际写入字体区分原字形与译文。
                     face_name = ''.join(c for c in face.name if c.isalnum()).lower()
+                    matrix = fitz.Matrix(*item['from_upright']) if 'from_upright' in item else fitz.Identity
+                    inverse = ~matrix
                     extracted = ''.join(c['c'] for c in page_chars[item['page']]
-                        if abs(c['origin'][1] - item['baseline']) < .01
+                        if c['dir'] == (matrix.a, matrix.b)
                         and ''.join(v for v in c['font'] if v.isalnum()).lower() == face_name
-                        and item['origin_x'] - .01 <= c['origin'][0] < end - .01)
+                        and abs((origin := fitz.Point(c['origin']) * inverse).y - item['baseline']) < .01
+                        and item['origin_x'] - .01 <= origin.x < end - .01)
                 else:
                     extracted = ''.join(c['c'] for c in page_chars[item['page']] if abs(c['origin'][1] - item['baseline']) < .01 and fitz.Point((c['bbox'][0] + c['bbox'][2]) / 2,
                                                                            (c['bbox'][1] + c['bbox'][3]) / 2) in rectangle)
@@ -697,6 +751,8 @@ def _run_preserved(root, *, provider, domain, plan_path, font_file, min_font_siz
                 error.original_page_coordinates = True
                 raise
         evidence['vector_precision'] = precision_evidence
+        if protected_unicode:
+            evidence['protected_text_unicode'] = protected_unicode
         evidence.update(source_sha256=digest(original_source), translated_sha256=digest(temporary),
                         layout_plan_sha256=plan_hash, font=font_evidence,
                         protected_region_count=len(protected), logical_group_count=len(units),

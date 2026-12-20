@@ -503,7 +503,7 @@ class ParagraphTests(unittest.TestCase):
                 detections.append({'page': 1, 'rect': [42, 218, 290, 255], 'kind': 'figure'})
                 doc.save(source)
             previous = extract_layout(source, detections, paragraph=True, reading_structure=6)
-            current = extract_layout(source, detections, paragraph=True)
+            current = extract_layout(source, detections, paragraph=True, reading_structure=8)
             by_text = {block['text']: block for block in current['blocks']}
             fixed = by_text['Appendix B: Maps of grid cells']
             self.assertEqual(current['reading_structure_revision'], 8)
@@ -837,7 +837,7 @@ class ParagraphTests(unittest.TestCase):
             initialize_run(source_pdf=source,run_dir=run,source_language='en',target_language='zh-CN')
             class Provider(TranslationProvider):
                 def translate(self,segments,context):
-                    return [Translation(s.id,'Fig. 1 | 水分与植被响应。' if 'Fig.' in s.source else
+                    return [Translation(s.id,'图1 | 水分与植被响应。' if 'Fig.' in s.source else
                                         '水分影响植被{v0}。') for s in segments]
             with patch('paperlocale.layout_detection.detect_regions',return_value=[]), patch('paperlocale.preserved_workflow.qa_run'):
                 result=run_preserved(run,provider=Provider(),domain=load_domain_pack('ecology'),
@@ -845,6 +845,7 @@ class ParagraphTests(unittest.TestCase):
             with fitz.open(result['rendered_pdf']) as doc:
                 text=doc[0].get_text()
                 self.assertNotIn('Water and vegetation response',text)
+                self.assertIn('图1',text.replace('\n',''))
                 self.assertIn('水分与植被响应',text.replace('\n',''))
                 self.assertIn('[1]',text.replace('\n',''))
                 # 引文原来在句尾约 x=270；译文只需几十点宽，应随文字左移。

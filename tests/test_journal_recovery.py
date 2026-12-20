@@ -16,6 +16,123 @@ from paperlocale.domains import load_domain_pack
 
 
 class JournalRecoveryTests(unittest.TestCase):
+    def test_ams_author_affiliations_require_matching_native_letter_markers(self):
+        from paperlocale.journals import ams_author_frontmatter
+
+        def span(text, baseline, size, font='Times-R'):
+            return dict(chars=[dict(c=ch) for ch in text], origin=(0, baseline), size=size, font=font, flags=4)
+
+        def line(y, *spans):
+            return dict(bbox=(80, y-8, 520, y+2), dir=(1, 0), spans=list(spans))
+
+        def recognized(lines):
+            return ams_author_frontmatter([{'lines': lines}], fitz.Rect(0, 0, 600, 800))
+
+        title = line(120, span('An example scientific title', 120, 15))
+        authors = [
+            line(147, span('ELI BECK,', 147, 10), span('a,b', 143, 7), span(' ANA KAY', 147, 10),
+                 span('c', 143, 7)),
+            line(158, span('JULES QUINN', 158, 10), span('b', 154, 7)),
+        ]
+        offices = [
+            line(y, span(label, y, 5.6), span(address, y, 8, 'Times-I'))
+            for y, label, address in [(171, 'a', ' Field Station, Gotham'),
+                                       (181, 'b', ' Faculty of Arts, Bay City'),
+                                       (191, 'c', ' West Observatory, Coast Town')]
+        ]
+        footer_date = line(228, span('(Manuscript received 30 May 2017, in ﬁnal form 8 June 2017)', 228, 8))
+        abstract = line(250, span('ABSTRACT', 250, 8))
+        after = line(261, span('d', 261, 5.6), span(' Experimental scale, site A', 261, 8, 'Times-I'))
+        marked = recognized([title, *authors, *offices, footer_date, abstract, after])
+        self.assertEqual(set(marked), {item['bbox'] for item in [*authors, *offices, footer_date]})
+        self.assertIn('收讫日期', marked[footer_date['bbox']])
+        with self.subTest('A general remark around the author list is not publication metadata'):
+            remark = line(228, span('The manuscript describes test station datasets.', 228, 8))
+            self.assertNotIn(remark['bbox'], recognized([title, *authors, *offices, remark, abstract]))
+        with self.subTest('A missing native author marker cannot prove a third affiliation'):
+            first_author = line(147, span('ELI BECK', 147, 10), span('a,b', 143, 7))
+            self.assertEqual(recognized([title, first_author, *authors[1:], *offices, abstract]), {})
+        with self.subTest('Ordinary same-baseline letters are not author superscripts'):
+            first_author = line(147, span('ELI BECK', 147, 10), span('a,b,c', 147, 7))
+            self.assertEqual(recognized([title, first_author, *authors[1:], *offices, abstract]), {})
+        with self.subTest('An affiliation sequence broken by a different index is not accepted'):
+            another_office = line(181, span('d', 181, 5.6), span(' North Station, Oak Town', 181, 8, 'Times-I'))
+            self.assertEqual(recognized([title, *authors, offices[0], another_office, offices[2], abstract]), {})
+        with self.subTest('The native abstract boundary is required'):
+            self.assertEqual(recognized([title, *authors, *offices, footer_date]), {})
+
+    def test_jcli_print_frontmatter_uses_distinct_indexed_and_unindexed_author_units(self):
+        from paperlocale.journals import jcli_author_frontmatter
+
+        def span(text, baseline, size, italic=False):
+            return dict(chars=[dict(c=ch) for ch in text], origin=(0, baseline), size=size,
+                        font='Times-I' if italic else 'Times-R', flags=4)
+
+        def line(y, *spans, width=260):
+            return dict(bbox=(300 - width / 2, y - 8, 300 + width / 2, y + 2), dir=(1, 0), spans=spans)
+
+        title = line(120, span('An example scientific title', 120, 15))
+        date = line(232, span('(Manuscript received 30 May 2017, in ﬁnal form 8 June 2017)', 232, 8))
+        abstract = line(254, span('ABSTRACT', 254, 8))
+        after = line(275, span('Center for Research, University of Bay City', 275, 8, italic=True))
+        doi = line(750, span('DOI: 10.1175/JCLI-D-17-1234.1', 750, 8), width=120)
+
+        def footnote(label):
+            return line(695, span(label, 695, 5.6), span(' Current afﬁliation: Test Office, Bay City', 695, 8))
+
+        def recognized(lines, footer, publication=doi):
+            all_lines = [title, *lines, date, abstract, after, footer]
+            if publication is not None:
+                all_lines.append(publication)
+            return jcli_author_frontmatter([{'lines': all_lines}], fitz.Rect(0, 0, 600, 800))
+
+        indexed = [
+            line(149, span('ELI BECK,', 149, 10), span('a,b', 145, 7), span(' ANN SOW', 149, 10), span('c,d', 145, 7)),
+            line(165, span('a', 165, 5.6), span(' Field Station, Gotham', 165, 8, italic=True)),
+            line(175, span('b', 175, 5.6), span(' Faculty of Arts,', 175, 8, italic=True)),
+            line(185, span('Bay City', 185, 8, italic=True), width=70),
+            line(195, span('c', 195, 5.6), span(' West Observatory, Coast Town', 195, 8, italic=True)),
+        ]
+        unindexed = [
+            line(149, span('ELI BECK', 149, 10), span('a', 145, 7)),
+            line(169, span('Test Bureau, South County', 169, 8, italic=True)),
+            line(179, span('Regional Office, Bay City', 179, 8, italic=True)),
+            line(201, span('ANNE SOW AND JAMES LEE', 201, 10)),
+            line(221, span('Research Station, Coast Town', 221, 8, italic=True)),
+        ]
+        for layout, label in ((indexed, 'd'), (unindexed, 'a')):
+            with self.subTest('Preserve only the verified frontmatter', label=label):
+                marked = recognized(layout, footnote(label))
+                self.assertEqual(set(marked), {item['bbox'] for item in [*layout, date]})
+                self.assertIn('收讫日期', marked[date['bbox']])
+            with self.subTest('The source DOI and real footer marker are mandatory', label=label):
+                self.assertEqual(recognized(layout, footnote(label), publication=None), {})
+                inline_doi = line(338, span('DOI: 10.1175/JCLI-D-17-1234.1', 338, 8))
+                self.assertEqual(recognized(layout, footnote(label), publication=inline_doi), {})
+                self.assertEqual(recognized(layout, footnote('z')), {})
+        with self.subTest('An ordinary prose line may not be mistaken for an address wrap'):
+            prose = line(185, span('We used observations from the Bay City site.', 185, 8), width=140)
+            self.assertEqual(recognized([*indexed[:3], prose, indexed[4]], footnote('d')), {})
+        with self.subTest('A nearby prose line may not stand in for a second author'):
+            paragraph = line(201, span('The experiments start in spring.', 201, 10))
+            self.assertEqual(recognized([*unindexed[:3], paragraph, unindexed[4]], footnote('a')), {})
+
+    def test_jcli_native_metadata_respects_original_paragraph_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.make_source(Path(tmp), journal=False)
+            with patch('paperlocale.journals.jcli_author_frontmatter', return_value={}) as classify:
+                general = extract_layout(source)
+                self.assertEqual(general['schema'], 1)
+                classify.assert_not_called()
+
+                compatible = extract_layout(source, paragraph=True, jcli_author_metadata=False)
+                self.assertEqual(compatible['schema'], 2)
+                self.assertNotIn('jcli_author_metadata_revision', compatible)
+                classify.assert_not_called()
+
+                extract_layout(source, paragraph=True)
+                classify.assert_called_once()
+
     def test_asce_explicit_font_style_ends_heading_group(self):
         from paperlocale.journals import publisher_style_flags
         from paperlocale.paragraph_layout import paragraph_groups

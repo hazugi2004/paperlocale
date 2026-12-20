@@ -111,8 +111,8 @@ class CodexProcessLifecycleTests(unittest.TestCase):
 
 class CodexProcessContractTests(unittest.TestCase):
     def test_unsupported_platform_is_rejected_before_launch(self):
-        with patch("paperlocale.providers.codex_local.os.name", "nt"), \
-                patch("paperlocale.providers.codex_local.subprocess.Popen") as launch:
+        with patch("paperlocale.providers.local_cli.os.name", "nt"), \
+                patch("paperlocale.providers.local_cli.subprocess.Popen") as launch:
             with self.assertRaisesRegex(NotImplementedError, "POSIX"):
                 _run_codex(["codex", "--version"], timeout=1)
             launch.assert_not_called()

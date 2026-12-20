@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from paperlocale.contracts import (
@@ -15,7 +16,7 @@ from paperlocale.contracts import (
     validate_translation_files,
     write_jsonl_atomic,
 )
-from paperlocale.domains import load_domain_pack
+from paperlocale.domains import GlossaryEntry, load_domain_pack
 
 
 class TranslationContractTest(unittest.TestCase):
@@ -51,6 +52,30 @@ class TranslationContractTest(unittest.TestCase):
         self.assertTrue(validate_translation(source, "www.nature.com/scientificdata"))
         prose = "The following dataset describes future compound climate extremes. " + source
         self.assertTrue(any("缺少中文" in e for e in validate_translation(prose, prose)))
+
+    def test_unsupported_lowercase_word_inside_chinese_prose(self) -> None:
+        source = "The coupled flow {v0} crosses both layers."
+        for target in ("土壤中的combined流量{v0}跨越两层。", "土壤中的 combined 流量{v0}跨越两层。"):
+            with self.subTest(target=target):
+                errors = validate_translation(source, target)
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith("mixed_prose "))
+        self.assertEqual(validate_translation(source, "土壤中的合流量{v0}跨越两层。"), [])
+
+    def test_mixed_prose_respects_supported_scientific_words(self) -> None:
+        domain = replace(self.domain, glossary=(GlossaryEntry("radiative correction", "用calib校正", True, ""),))
+        examples = (
+            ("We used xarray and the Medlyn model.", "我们用xarray计算Medlyn模型。", {}),
+            ("The amount is expressed in moles.", "该物质的量用mol表示。", {}),
+            ("The indexed variable is {v0}.", "模型用root命名变量{v0}。", {"anchor_text": {"{v0}": "root"}}),
+            ("Apply the radiative correction.", "模型用calib校正。", {"domain": domain}),
+            ("Use the predictor.", "模型用ABC预测。", {}),
+        )
+        for source, target, kwargs in examples:
+            with self.subTest(target=target):
+                self.assertEqual(validate_translation(source, target, **kwargs), [])
+        self.assertTrue(any(error.startswith("mixed_prose ")
+                            for error in validate_translation("Use a new method.", "模型用calib校正。", domain)))
 
     def test_data_field_stays_exact_and_copyable(self) -> None:
         source = "We used the daytime partitioning reference variable (GPP_DT_VUT_REF)."
@@ -115,6 +140,32 @@ class TranslationContractTest(unittest.TestCase):
                 remaining = protected_counts(heading)["abbreviation"]
                 # 图号 S1 是需要保留的真实标记；其余全大写普通栏目词可翻译。
                 self.assertEqual(remaining, {"S1": 1} if heading == "FIGURE S1" else {})
+
+    def test_numbered_uppercase_headings_allow_translation_of_ordinary_words(self) -> None:
+        cases = (
+            ("3) CRU TEMPERATURE DATA", "3) CRU气温数据", {"CRU": 1}),
+            ("5) GRIDDED DATASET PROCESSING", "5) 格点数据集处理", {}),
+            ("1) SOIL MOISTURE AND LATENT HEATING", "1) 土壤湿度与潜热加热", {}),
+            ("2) PRECIPITATION FEEDBACK ON AIR\nTEMPERATURE", "2) 降水对气温的反馈", {}),
+            ("1) ENERGY BUDGET TERMS", "1) 能量收支项", {}),
+            ("2) AIR TEMPERATURE", "2) 气温", {}),
+            ("4) GLEAM AND CERES-EBAF TEMPERATURE DATA", "4) GLEAM和CERES-EBAF气温数据",
+             {"GLEAM": 1, "CERES-EBAF": 1}),
+        )
+        for source, target, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(protected_counts(source, domain=self.domain)["abbreviation"], expected)
+                self.assertEqual(validate_translation(source, target, self.domain), [])
+                self.assertIn("编号小节标题缺少中文译文", validate_translation(source, source, self.domain))
+
+    def test_numbered_headings_still_require_scientific_identifiers_and_number(self) -> None:
+        source = "3) CRU TEMPERATURE DATA"
+        self.assertTrue(any("CRU" in error for error in validate_translation(source, "3) 气温数据", self.domain)))
+        self.assertTrue(any("number" in error for error in validate_translation(source, "5) CRU气温数据", self.domain)))
+        self.assertEqual(protected_counts("2) AIR AND ON PRODUCTS")["abbreviation"], {"AIR": 1, "ON": 1, "PRODUCTS": 1})
+        self.assertEqual(protected_counts("4) GLEAM AIR-TEMPERATURE-1")["abbreviation"],
+                         {"GLEAM": 1, "AIR-TEMPERATURE-1": 1})
+        self.assertEqual(protected_counts("Outputs from the TEMPERATURE model")["abbreviation"], {"TEMPERATURE": 1})
 
     def test_geographic_abbreviations_may_be_naturally_translated(self) -> None:
         """国家名和明确的美国地址州码可译为中文，不要求重复英文表面形式。"""

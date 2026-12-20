@@ -3,9 +3,9 @@
 ## Secrets
 
 - 不要提交 API Key、`.env`、`~/.codex/auth.json` 或任何 OAuth Token。
-- API Provider 只从进程环境读取密钥。
+- API Provider 可从进程环境读取密钥。Gemini API 也接受用户指定的单行本地密钥文件，macOS App 保存该文件的路径。官方 OpenAI API 密钥可由 macOS 钥匙串保存。
 - 远程 API Provider 强制使用 HTTPS；明文 HTTP 只允许本机 loopback 服务。
-- `codex-local` 只复用 Codex 自己管理的本机登录态，不读取认证文件。
+- `codex-local` 和 `antigravity-local` 各自调用已登录的本机 CLI。认证文件由相应 CLI 管理。
 
 ## Trust boundary
 

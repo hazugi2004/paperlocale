@@ -6,6 +6,7 @@
 """
 import hashlib
 import math
+import re
 import unicodedata
 
 from fontTools.pens.recordingPen import RecordingPen
@@ -269,9 +270,122 @@ def _compose_overlaid_acute(line):
         line['spans'] = [span for span in line['spans'] if span['chars']]
 
 
+def restore_wide_math_hats(page, raw, cache):
+    """将提取器误贴到左侧正文的数学帽符接回原生绘制的两字变量。"""
+    mark = '\u0302'
+    lines = [line for block in raw for line in block.get('lines', []) if tuple(line['dir']) == (1, 0)]
+    if not any(c['c'] == mark for line in lines for s in line['spans'] for c in s['chars']):
+        return
+    traces = page.get_texttrace()
+    candidates = []
+    for accent, base in zip(traces, traces[1:]):
+        if (accent['font'] != 'StixTwoMathExt' or len(accent['chars']) != 1
+                or accent['dir'] != (1, 0) or accent['type'] != 0 or not accent['opacity']
+                or base['dir'] != (1, 0) or base['type'] != 0 or not base['opacity']
+                or not re.fullmatch(r'STIX-(?:Bold)?Italic', base['font'])):
+            continue
+        item, = accent['chars']
+        letters = base['chars']
+        if (item[0] != ord(mark) or item[1] not in {4, 5} or len(letters) != 2
+                or not all(65 <= row[0] <= 90 and row[1] >= 0 for row in letters)):
+            continue
+        candidates.append((accent, item, base, letters))
+    consumed = set()
+    for line in lines:
+        visible = [(span, c) for span in line['spans'] for c in span['chars'] if c['c'].strip()]
+        for (span, old), (left, first), (right, second) in zip(visible, visible[1:], visible[2:]):
+            if old['c'] != mark or span['font'] != 'StixTwoMathExt' or old['bbox'][2] != old['bbox'][0]:
+                continue
+            following = ((left, first), (right, second))
+            matches = [(accent, item, base, letters) for accent, item, base, letters in candidates
+                       if math.dist(old['origin'], item[2]) <= .7 * accent['size']
+                       and all(raw_span['font'] == base['font'] and char['c'] == chr(letter[0])
+                               and math.dist(char['origin'], letter[2]) < .002
+                               for (raw_span, char), letter in zip(following, letters))]
+            if len(matches) != 1 or any('_wide_hat_base' in c for _, c in following):
+                continue
+            accent, item, base, letters = matches[0]
+            source = {'text': mark, 'origin': list(item[2]), 'rect': list(item[3])}
+            glyphs = _source_anchor_glyphs(page, [source], cache)
+            if not glyphs or len(glyphs) != 1 or glyphs[0]['glyph_id'] != item[1]:
+                continue
+            ink = glyphs[0]['rect']
+            left_edge, right_edge = letters[0][3][0], letters[-1][3][2]
+            if (ink.is_empty or ink.y1 >= min(letter[2][1] for letter in letters)
+                    or not left_edge < (ink.x0 + ink.x1) / 2 < right_edge
+                    or min(right_edge, ink.x1) - max(left_edge, ink.x0) < .6 * (right_edge - left_edge)
+                    or not 0 < letters[0][2][1] - item[2][1] < .4 * base['size']):
+                continue
+            # 用真实墨迹和绘制字框的并集做删除/保护，保留字体、GID 和
+            # 原生原点以便删除后直接比对 trace。前一正文词不再持有帽符。
+            source['rect'] = [min(ink.x0, item[3][0]), min(ink.y0, item[3][1]),
+                              max(ink.x1, item[3][2]), max(ink.y1, item[3][3])]
+            source['source_trace'] = {'font': accent['font'], 'gid': item[1]}
+            first['_wide_hat_prefix'] = source
+            first['_wide_hat_base'] = second['_wide_hat_base'] = True
+            second['_wide_hat_suffix'] = mark
+            consumed.add(id(old))
+    if consumed:
+        for line in lines:
+            for span in line['spans']:
+                span['chars'] = [char for char in span['chars'] if id(char) not in consumed]
+            line['spans'] = [span for span in line['spans'] if span['chars']]
+
+
+# Journal of Hydrometeorology, DOI 10.1175/JHM-D-17-0130.1。已核对嵌入
+# CFF 的实际轮廓及原页。控制码对应括号中的函数自变量占位点，分号
+# 编码对应数值前的近似号。旧计划仍按产生时的符号修订核对。
+_REVIEWED_INLINE_MATH_OUTLINES = {
+    ('\x01', 'a89f819f9176e66a2968a05d0ddfaec11729e1bea6cbdf8f4a6f4e86d005c285'): '⋅',
+    (';', '549ac06998da54dd051c353391c00a19471df8135e915294f46b71effb3bba9d'): '∼',
+}
+
+# HESS, DOI 10.5194/hess-25-1569-2021，原页中的 ΔR 与 ΔCP 都使用
+# MTMI Type 1 的 Delta1；文本层错误编码为数字 1。字体名只缩小
+# 查询范围，实际替换需要唯一绘制字形和完整轮廓吻合。
+_REVIEWED_DELTA_OUTLINES = {
+    ('pfa', 1000, 'cf41e7d38da680d1372e212b77f8929b0a17e7333948be0b701ccd4495c034bb'): 'Δ',
+}
+
+
+def _restore_reviewed_inline_math(page, line, cache):
+    """同基线的相邻符号和唯一 CFF 字形共同限定语义，原字形用于保版。"""
+    if tuple(line['dir']) != (1, 0):
+        return
+    visible = [char for span in line['spans'] for char in span['chars']
+               if not char['c'].isspace()]
+    for index, (char, right) in enumerate(zip(visible, visible[1:])):
+        code = char['c']
+        if code == '\x01' and index > 0 and right['c'] == ')' and visible[index - 1]['c'] == '(':
+            neighbors = (visible[index - 1], right)
+        elif code == ';' and right['c'] in '0123456789':
+            neighbors = (right,)
+        else:
+            continue
+        if any(abs(neighbor['origin'][1] - char['origin'][1]) > .05 for neighbor in neighbors):
+            continue
+        native = {'text': code, 'rect': char['bbox'], 'origin': char['origin']}
+        glyphs = _source_anchor_glyphs(page, [native], cache)
+        if not glyphs or len(glyphs) != 1 or glyphs[0].get('truetype') or 'source_code' in glyphs[0]:
+            continue
+        glyph, = glyphs
+        _, outlines, scale, kind = cache[glyph['xref']]
+        if kind != 'cff' or scale != .001:
+            continue
+        key = ('reviewed-inline-math', glyph['xref'], glyph['name'], code)
+        if key not in cache:
+            pen = RecordingPen()
+            outlines[glyph['name']].draw(pen)
+            digest = hashlib.sha256(repr(pen.value).encode()).hexdigest()
+            cache[key] = _REVIEWED_INLINE_MATH_OUTLINES.get((code, digest))
+        if cache[key]:
+            char['native_text'], char['c'] = code, cache[key]
+
+
 def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_math=False,
                              reviewed_brackets=False, reviewed_decimals=False, reviewed_type1=False,
-                             reviewed_overlays=False, reviewed_micro_sign=False, reviewed_spacing_accents=False):
+                             reviewed_overlays=False, reviewed_micro_sign=False, reviewed_spacing_accents=False,
+                             reviewed_inline_math=False):
     """新计划专用：已核验异常轮廓恢复语义；无墨迹字符恢复空白。
 
     不推断未知控制码，也不向模型传入乱码。空白要由实际原字形的空
@@ -286,9 +400,10 @@ def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_ma
                 type1_math = reviewed_type1 and span['font'].startswith('MTEX')
                 for char in span['chars']:
                     micro_candidate = reviewed_micro_sign and span['font'] == 'AdvP697C' and char['c'] == 'm'
+                    delta_candidate = reviewed_inline_math and span['font'] == 'MTMI' and char['c'] == '1'
                     if (char['c'].isprintable() and not (printable_math and char['c'] in 'ðÞ¼' or latin_math and char['c'] == 'q'
                             or reviewed_decimals and char['c'] == ':' or type1_math and char['c'] == 'p'
-                            or micro_candidate)
+                            or micro_candidate or delta_candidate)
                             or char['c'].isspace() or char['c'] == '\u00ad'):
                         continue
                     native = {'text': char['c'], 'rect': char['bbox'], 'origin': char['origin']}
@@ -316,7 +431,8 @@ def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_ma
                     # 也防止新表命中/旧表None在不同修订间互相污染。
                     decimal_candidate = reviewed_decimals and char['c'] == ':'
                     key = ('corpus-semantic', glyph['xref'], glyph['name'], reviewed_brackets,
-                           reviewed_decimals, decimal_candidate, reviewed_type1, reviewed_overlays, micro_candidate)
+                           reviewed_decimals, decimal_candidate, reviewed_type1, reviewed_overlays,
+                           micro_candidate, delta_candidate)
                     if key not in cache:
                         pen = RecordingPen()
                         outlines[glyph['name']].draw(pen)
@@ -331,6 +447,8 @@ def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_ma
                             semantic = REVIEWED_TYPE1_OUTLINES.get(identity)
                         if semantic is None and reviewed_overlays:
                             semantic = REVIEWED_OVERLAY_OUTLINES.get(identity)
+                        if semantic is None and delta_candidate:
+                            semantic = _REVIEWED_DELTA_OUTLINES.get(identity)
                         if (semantic is None and micro_candidate and glyph['glyph_id'] == 6 and glyph['name'] == 'm'
                                 and identity == _CSIRO_MICRO_SIGN_OUTLINE):
                             _, _, _, program = page.parent.extract_font(glyph['xref'])
@@ -345,3 +463,5 @@ def restore_verified_symbols(page, raw, cache, *, printable_math=False, latin_ma
                 _compose_overlaid_acute(line)
             if reviewed_spacing_accents and any(c['c'] in {'˘', '´'} for s in line['spans'] for c in s['chars']):
                 _compose_spacing_accents(page, line, cache)
+            if reviewed_inline_math:
+                _restore_reviewed_inline_math(page, line, cache)

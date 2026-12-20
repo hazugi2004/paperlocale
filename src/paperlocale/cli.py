@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import sys
 from pathlib import Path
@@ -18,13 +19,17 @@ from .contracts import validate_translation, validate_translation_files
 from .domains import load_domain_pack
 from .evaluation import evaluate_provider, write_evaluation_report
 from .pipeline import translate_segment_file
+from .process_environment import local_helper_environment
 from .providers import (
     REASONING_EFFORTS,
+    AntigravityLocalProvider,
     CodexLocalProvider,
+    GeminiAPIProvider,
     OpenAIAPIProvider,
     OpenAICompatibleProvider,
     QwenMTProvider,
 )
+from .providers.gemini_api import gemini_model_catalog
 from .references import REFERENCE_POLICIES
 from .workflow import (
     accept_run,
@@ -47,8 +52,12 @@ from .workflow import (
     validate_run,
 )
 
-PROVIDER_CHOICES = ("codex-local", "openai-api", "openai-compatible", "qwen-mt")
-API_KEY_ENV_HELP = "API key variable (default: OPENAI_API_KEY for openai-api, PAPERLOCALE_API_KEY otherwise)"
+PROVIDER_CHOICES = ("codex-local", "antigravity-local", "openai-api", "gemini-api", "openai-compatible", "qwen-mt")
+CLI_REASONING_EFFORTS = (*REASONING_EFFORTS, "minimal")
+API_KEY_ENV_HELP = (
+    "API key variable (default: OPENAI_API_KEY for openai-api, PAPERLOCALE_API_KEY for compatible APIs; "
+    "GEMINI_API_KEY is reserved for gemini-api)"
+)
 
 
 def _domain_check(identifier: str) -> None:
@@ -119,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     domain = subparsers.add_parser("domain-check", help="验证内置或外部领域包")
     domain.add_argument("domain")
 
+    provider_models = subparsers.add_parser("provider-models", help="显示 Provider 支持的模型与档位，无需连接 API")
+    provider_models.add_argument("--provider", choices=("gemini-api",), required=True)
+    provider_models.add_argument("--json", action="store_true", help="输出模型目录 JSON")
+
     provider_eval = subparsers.add_parser(
         "provider-eval",
         help="用领域案例生成 Provider 合同与人工语义复核报告",
@@ -130,8 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     provider_eval.add_argument("--model")
-    provider_eval.add_argument("--reasoning-effort", choices=REASONING_EFFORTS)
+    provider_eval.add_argument("--reasoning-effort", choices=CLI_REASONING_EFFORTS)
     provider_eval.add_argument("--codex-bin")
+    provider_eval.add_argument("--agy-bin", help="显式指定 Antigravity CLI (agy) 路径")
     provider_eval.add_argument("--base-url")
     provider_eval.add_argument("--api-key-env", help=API_KEY_ENV_HELP)
     provider_eval.add_argument("--api-key-csv", type=Path, help="Qwen-MT：读取CSV中唯一完整sk-密钥字段；优先于环境变量")
@@ -152,8 +166,9 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     translate.add_argument("--model")
-    translate.add_argument("--reasoning-effort", choices=REASONING_EFFORTS)
+    translate.add_argument("--reasoning-effort", choices=CLI_REASONING_EFFORTS)
     translate.add_argument("--codex-bin")
+    translate.add_argument("--agy-bin", help="显式指定 Antigravity CLI (agy) 路径")
     translate.add_argument("--base-url")
     translate.add_argument("--api-key-env", help=API_KEY_ENV_HELP)
     translate.add_argument("--api-key-csv", type=Path, help="Qwen-MT：读取CSV中唯一完整sk-密钥字段；优先于环境变量")
@@ -201,10 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--provider", choices=PROVIDER_CHOICES
     )
     run.add_argument("--output-pdf", type=Path, help="译文 PDF 保存位置；续跑默认沿用已记录位置，不覆盖无关文件")
-    run.add_argument("--model", help="codex-local defaults to gpt-6-sol; openai-api requires an explicit model; resume uses the recorded model")
-    run.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
-                     help="codex-local 新运行默认 medium；续跑沿用原档位")
+    run.add_argument("--model", help="Codex 默认 gpt-6-sol；Gemini 用 provider-models，Antigravity 用 agy models；续跑沿用已记录的模型")
+    run.add_argument("--reasoning-effort", choices=CLI_REASONING_EFFORTS,
+                     help="Codex 新运行默认 medium；Gemini 查看 provider-models；续跑沿用原档位")
     run.add_argument("--codex-bin")
+    run.add_argument("--agy-bin", help="显式指定 Antigravity CLI (agy) 路径")
     run.add_argument("--base-url")
     run.add_argument("--api-key-env", help=API_KEY_ENV_HELP)
     run.add_argument("--api-key-csv", type=Path, help="Qwen-MT：读取CSV中唯一完整sk-密钥字段；优先于环境变量")
@@ -316,14 +332,18 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
     )
     run_translate.add_argument("--model")
-    run_translate.add_argument("--reasoning-effort", choices=REASONING_EFFORTS)
+    run_translate.add_argument("--reasoning-effort", choices=CLI_REASONING_EFFORTS)
     run_translate.add_argument("--contract-repair", action=argparse.BooleanOptionalAction, default=True)
     run_translate.add_argument("--codex-bin")
+    run_translate.add_argument("--agy-bin", help="显式指定 Antigravity CLI (agy) 路径")
     run_translate.add_argument("--base-url")
     run_translate.add_argument("--api-key-env", help=API_KEY_ENV_HELP)
     run_translate.add_argument("--api-key-csv", type=Path, help="Qwen-MT：读取CSV中唯一完整sk-密钥字段；优先于环境变量")
     run_translate.add_argument("--max-segments", type=int, default=200)
     run_translate.add_argument("--max-characters", type=int, default=30000)
+    for command in (provider_eval, translate, run, run_translate):
+        command.add_argument("--api-key-file", type=Path,
+                             help="gemini-api：读取仅含一行密钥的本机文件；优先于 GEMINI_API_KEY")
 
     run_validate = subparsers.add_parser("validate", help="全量验证一个运行的译文")
     run_validate.add_argument("--run-dir", type=Path, required=True)
@@ -446,20 +466,61 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _gemini_api_key(key_file: Path | None) -> str:
+    """从明确选择的文件或当前进程取得密钥，错误不包含路径和内容。"""
+    if key_file is None:
+        key = os.environ.get("GEMINI_API_KEY", "")
+        if not key:
+            raise ValueError("Set GEMINI_API_KEY or provide --api-key-file for Gemini API")
+        return key
+    try:
+        path = key_file.expanduser()
+        if not path.is_file():
+            raise OSError
+        with path.open("rb") as handle:
+            key = handle.read(4097)
+        if len(key) > 4096:
+            raise ValueError
+        return key.decode("ascii").removesuffix("\n").removesuffix("\r")
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Could not read a single Gemini API key from --api-key-file") from None
+
+
 def _provider_from_args(args: argparse.Namespace):
     """根据明确命令行选择构造唯一 Provider，不做自动回退。"""
 
     key_csv = getattr(args, "api_key_csv", None)
     if key_csv is not None and args.provider != "qwen-mt":
         raise ValueError("--api-key-csv 只适用于 qwen-mt")
+    key_file = getattr(args, "api_key_file", None)
+    if key_file is not None and args.provider != "gemini-api":
+        raise ValueError("--api-key-file 只适用于 gemini-api")
+    # 其他服务可覆盖自定义变量，但不能读取 Gemini API 的专用密钥。
+    if args.provider != "gemini-api" and getattr(args, "api_key_env", None) == "GEMINI_API_KEY":
+        raise ValueError("GEMINI_API_KEY is reserved for gemini-api and cannot be used with --api-key-env")
+    if getattr(args, "agy_bin", None) is not None and args.provider != "antigravity-local":
+        raise ValueError("--agy-bin 只适用于 antigravity-local")
     if args.provider == "codex-local":
         return CodexLocalProvider(
             model=args.model or "gpt-6-sol",
             reasoning_effort=args.reasoning_effort or "medium",
             codex_bin=args.codex_bin,
         )
+    if args.provider == "antigravity-local":
+        if args.base_url is not None or args.api_key_env is not None:
+            raise ValueError("antigravity-local 使用本机登录态，请移除 API 地址和密钥选项")
+        return AntigravityLocalProvider(
+            model=args.model, reasoning_effort=args.reasoning_effort, agy_bin=args.agy_bin,
+        )
+    if args.provider == "gemini-api":
+        if args.base_url is not None or args.api_key_env is not None:
+            raise ValueError("gemini-api uses the fixed Google endpoint and GEMINI_API_KEY or --api-key-file")
+        if not args.model:
+            raise ValueError("gemini-api requires --model; see paperlocale provider-models --provider gemini-api")
+        return GeminiAPIProvider(api_key=_gemini_api_key(key_file), model=args.model,
+                                 reasoning_effort=args.reasoning_effort)
     if args.reasoning_effort:
-        raise ValueError("--reasoning-effort 当前只适用于 codex-local")
+        raise ValueError("--reasoning-effort 只适用于 codex-local、antigravity-local 和 gemini-api")
     key_env = args.api_key_env or ("OPENAI_API_KEY" if args.provider == "openai-api" else "PAPERLOCALE_API_KEY")
     if args.provider == "openai-api":
         if args.base_url is not None:
@@ -523,11 +584,11 @@ def _enter_legacy_environment(args: argparse.Namespace) -> None:
     versions = subprocess.run(
         [str(interpreter), "-I", "-c", "from importlib.metadata import version; "
          "print(version('paperlocale'), version('PyMuPDF'))"],
-        capture_output=True, text=True, timeout=30, check=False,
+        capture_output=True, text=True, timeout=30, check=False, env=local_helper_environment(),
     )
     if versions.returncode or versions.stdout.split() != [__version__, "1.25.2"]:
         raise RuntimeError(f"旧模式需要在独立环境安装 paperlocale[legacy-layout]=={__version__}：{interpreter}")
-    # 保留 PID、流、取消信号及原参数，包括用户明确指定的 --pdf2zh-bin。
+    # 重新执行同版本 PaperLocale，保留 PID、信号、参数及翻译续跑所需的环境。
     os.execv(str(interpreter), [str(interpreter), "-I", "-m", "paperlocale", *sys.argv[1:]])
 
 
@@ -555,7 +616,6 @@ def main() -> int:
         print_error(error, root)
         if root is not None and args.command not in {"repair-inspect", "repair-choice", "manual-revision"}:
             from .diagnostics import record_error, print_context
-            import json
             report = record_error(error, root, command=args.command)
             print_context(report)
             print('PAPERLOCALE_ERROR ' + json.dumps(report, ensure_ascii=False), flush=True)
@@ -563,12 +623,25 @@ def main() -> int:
 
 
 def _apply_run_provider_defaults(args: argparse.Namespace, manifest: dict, is_new: bool) -> None:
-    """新运行默认 Codex；已有官方 API 或 Codex 断点沿用记录的模型身份。"""
+    """新运行默认 Codex；已有官方 API 或本机 CLI 断点沿用记录的模型身份。"""
     recorded = manifest.get("translation_provider")
+    if isinstance(recorded, dict) and recorded.get("provider") == "gemini-api":
+        args.provider = args.provider or "gemini-api"
+        if args.provider == "gemini-api":
+            args.model = args.model or recorded.get("model")
+            if args.reasoning_effort is None:
+                args.reasoning_effort = recorded.get("reasoning_effort")
+        return
     if isinstance(recorded, dict) and recorded.get("provider") == "openai-api":
         args.provider = args.provider or "openai-api"
         if args.provider == "openai-api":
             args.model = args.model or recorded.get("model")
+        return
+    if isinstance(recorded, dict) and recorded.get("provider") == "antigravity-local":
+        args.provider = args.provider or "antigravity-local"
+        if args.provider == "antigravity-local" and not args.model:
+            args.model = recorded.get("model")
+            args.reasoning_effort = args.reasoning_effort or recorded.get("reasoning_effort")
         return
     codex_recorded = isinstance(recorded, dict) and recorded.get("provider") == "codex-local"
     if args.provider is None and (is_new or manifest["status"] == "initialized" or codex_recorded):
@@ -587,18 +660,23 @@ def _run_domain(identifier: str, manifest: dict, *, web_batch: dict | None = Non
 
 
 def _execute(args: argparse.Namespace) -> int:
+    if args.command == "provider-models":
+        catalog = gemini_model_catalog()
+        if args.json:
+            print(json.dumps(catalog, ensure_ascii=False))
+        else:
+            for model in catalog["models"]:
+                print(f"{model['id']}  {', '.join(model['reasoning_efforts'])}")
+        return 0
     if args.command == "journal-info":
-        import json
         from .journals import identify_journal
         print(json.dumps(identify_journal(args.source_pdf.expanduser().resolve()), ensure_ascii=False, indent=2))
         return 0
     if args.command == "repair-inspect":
-        import json
         from .diagnostics import inspect_repair
         print(json.dumps(inspect_repair(args.run_dir, args.error_id), ensure_ascii=False))
         return 0
     if args.command == "repair-choice":
-        import json
         from .repair_choices import apply_choice
         edits = json.loads(args.edits_file.read_text()) if args.edits_file else None
         if args.check_only:
@@ -611,7 +689,6 @@ def _execute(args: argparse.Namespace) -> int:
         print("修复选项已应用；回退不会自动重启模型，其他选项可从原断点继续。")
         return 0
     if args.command == "manual-revision":
-        import json
         from .manual_revision import manual_revision
         if args.page < 1 or args.check_only and not args.edit_file:
             raise ValueError('请输入有效页码，预检还需提供待采用的译文。')
@@ -714,7 +791,6 @@ def _execute(args: argparse.Namespace) -> int:
                 generate_qa=not args.no_qa)
             from .progress import emit_progress
             if (root / 'translation_coverage.json').exists():
-                import json
                 coverage = json.loads((root / 'translation_coverage.json').read_text())
                 skipped = coverage.get('user_skipped_segments', []) + coverage.get('user_skipped_blocks', [])
                 if skipped:
@@ -827,7 +903,10 @@ def _execute(args: argparse.Namespace) -> int:
         print(f"ChatGPT Web 回复导入完成：复用 {reused}，新译 {translated}")
         return 0
     if args.command == "translate":
-        pack = _run_domain(args.domain, load_manifest(args.run_dir.expanduser().resolve()))
+        manifest = load_manifest(args.run_dir.expanduser().resolve())
+        if args.provider == "gemini-api":
+            _apply_run_provider_defaults(args, manifest, is_new=False)
+        pack = _run_domain(args.domain, manifest)
         reused, translated = translate_run(
             run_dir=args.run_dir,
             provider=_provider_from_args(args),
@@ -848,8 +927,6 @@ def _execute(args: argparse.Namespace) -> int:
         print(f"PDF 已重建：{render_run(args.run_dir, args.pdf2zh_bin)}")
         return 0
     if args.command == "status":
-        import json
-
         print(json.dumps(load_manifest(args.run_dir.resolve()), ensure_ascii=False, indent=2))
         return 0
     if args.command == "qa":

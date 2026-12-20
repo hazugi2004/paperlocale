@@ -157,7 +157,7 @@ def _bind_font(page, alias: str, reference: int) -> None:
 
 def insert_text_exact(page, origin, text: str, *, fontname: str, font_xref: int,
                       font, fontsize: float, aliases: dict[str, int],
-                      font_refs: dict) -> None:
+                      font_refs: dict, from_upright=None) -> None:
     """按原字宽连续写入，用独立 ToUnicode 保留需显式映射的字符。
 
     输入字体必须已经用同一份 font buffer 嵌入本页；font_refs 仅在当前输出
@@ -166,6 +166,10 @@ def insert_text_exact(page, origin, text: str, *, fontname: str, font_xref: int,
     """
     document = page.parent
     x, y = origin
+    if from_upright is not None:
+        from pymupdf import Matrix, Point
+        from_upright = Matrix(*from_upright)
+        rotation = 90 if from_upright.b < 0 else 270
     for character, group in groupby(text, key=lambda c: c if c in aliases else None):
         run = ''.join(group)
         selected = fontname
@@ -192,5 +196,9 @@ def insert_text_exact(page, origin, text: str, *, fontname: str, font_xref: int,
             reference = font_refs[key]
             selected = f'PLUnicode{reference}'
             _bind_font(page, selected, reference)
-        page.insert_text((x, y), run, fontname=selected, fontsize=fontsize)
+        if from_upright is None:
+            page.insert_text((x, y), run, fontname=selected, fontsize=fontsize)
+        else:
+            page.insert_text(Point(x, y) * from_upright, run, fontname=selected,
+                             fontsize=fontsize, rotate=rotation)
         x += font.text_length(run, fontsize=fontsize)

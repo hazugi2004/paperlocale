@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 
+from .caption_labels import project_cached_caption
 from .contracts import read_jsonl, unresolved_statistical_denominator, validate_translation
 from .domains import load_domain_pack
 from .error_categories import LAYOUT_CAPACITY_GUIDANCE, rule_detail
@@ -24,13 +25,15 @@ def occurrence_id(location: dict) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def revision_errors(source: str, target: str, domain, anchors: dict, confirmation: str | None) -> list[str]:
+def revision_errors(source: str, target: str, domain, anchors: dict, confirmation: str | None, *,
+                    caption: bool = False) -> list[str]:
     """保存和续跑共用同一份内容检查，手工确认仅能对应一个明确的待核对分母。"""
     if any(char in '\r\n\t\v\f\x85\u2028\u2029' for char in target):
         return ['请将修订写为一个段落。页面会自动折行，请移除手工换行或制表符。']
     if confirmation is not None and confirmation != unresolved_statistical_denominator(source):
         return ['确认的统计分母与当前原文待核对项不一致。']
-    errors = validate_translation(source, target, domain, confirmed_denominator=confirmation, anchor_text=anchors)
+    errors = validate_translation(source, target, domain, confirmed_denominator=confirmation,
+                                  anchor_text=anchors, caption=caption)
     errors += restored_content_errors(source, target, anchors)
     for marker, anchor in anchors.items():
         # 旧计划可能只将「(Fig. 3」做成固定字形。能从源句确认的紧邻
@@ -137,6 +140,7 @@ def manual_revision(root: Path, *, page: int, error_id: str | None,
     segments = {row['id']: row['source'] for row in read_jsonl(root / 'segments.jsonl')}
     translations = root / 'translations.jsonl'
     targets = {row['id']: row['target'] for row in read_jsonl(translations)} if translations.exists() else {}
+    captions = set(context.get('caption_segment_ids', ()))
     skipped = set(read_choices(root, manifest['source_sha256'])['skip'])
     items = []
     for location in locations:
@@ -151,6 +155,9 @@ def manual_revision(root: Path, *, page: int, error_id: str | None,
         if target is None:
             continue
         source = segments[sid]
+        caption = sid in captions
+        if caption and report_items is None and identifier not in revisions:
+            target = project_cached_caption(source, target)
         anchors = location.get('anchors', context['anchors'].get(sid, {}))
         for marker in re.findall(r'\{v\d+\}', source):
             # 老断点的映射以文本 ID 保存。若同 ID 的当前原句对不上，
@@ -161,8 +168,10 @@ def manual_revision(root: Path, *, page: int, error_id: str | None,
             expanded = re.sub(r'\{v\d+\}', lambda m: anchors[m[0]], source)
             if expanded != location['source']:
                 continue
-            confirmation = revisions.get(identifier, {}).get('confirmed_denominator')
-            errors = revision_errors(source, target, domain, anchors, confirmation)
+            revision = revisions.get(identifier)
+            confirmation = revision.get('confirmed_denominator') if revision else None
+            current_caption = caption and (not revision or revision.get('caption_label_revision') == 1)
+            errors = revision_errors(source, target, domain, anchors, confirmation, caption=current_caption)
             items.append({**location, 'segment_id': sid, 'id': identifier, 'validation_source': source,
                           'target': target, 'anchors': anchors, 'rule_details': [rule_detail(e) for e in errors],
                           'unresolved_denominator': unresolved_statistical_denominator(source)})
@@ -187,7 +196,8 @@ def manual_revision(root: Path, *, page: int, error_id: str | None,
         raise ValueError('所选区块或译文已变化，请重新定位后再修订。')
     target = edit['target']
     confirmation = edit.get('confirm_denominator')
-    errors = revision_errors(item['validation_source'], target, domain, item['anchors'], confirmation)
+    errors = revision_errors(item['validation_source'], target, domain, item['anchors'], confirmation,
+                             caption=item['segment_id'] in captions)
     # 实际内容问题优先。正文和确认状态都未改动时，按当前操作解释为何无法继续。
     if (not errors and (layout_capacity or expected_hash or item['id'] in revisions) and item['target'] == target and
             confirmation == revisions.get(item['id'], {}).get('confirmed_denominator')):
@@ -203,7 +213,8 @@ def manual_revision(root: Path, *, page: int, error_id: str | None,
         raise ValueError('保存期间运行已变化，请重新定位所选区块。')
     revisions[item['id']] = {'segment_id': item['segment_id'], 'page': page, 'before': item['target'], 'target': target,
                              'confirmed_denominator': confirmation, 'error_id': error_id,
-                             'previous_rendered_sha256': expected_hash}
+                             'previous_rendered_sha256': expected_hash,
+                             **({'caption_label_revision': 1} if item['segment_id'] in captions else {})}
     # 同一次原子写入同时登记人工正文和撤销旧候选的验收身份。旧 PDF
     # 和导出可追溯，只有新版经过机器检查和明确验收才可重新正式导出。
     manifest.update(manual_revisions=revisions, status='collected', rendered_pdf=None, rendered_sha256=None)

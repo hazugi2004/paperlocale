@@ -5,10 +5,36 @@ from pathlib import Path
 import pymupdf as fitz
 
 from paperlocale.source_layout import extract_layout, load_plan, save_json, units_from_plan
-from paperlocale.source_word_boundaries import has_word_gap, protect_terminal_unit, split_at_word_gaps
+from paperlocale.source_word_boundaries import (
+    has_word_gap, protect_greek_variable_subscripts, protect_terminal_unit, split_at_word_gaps,
+)
 
 
 class SourceWordBoundaryTests(unittest.TestCase):
+    def test_protect_lowered_text_after_greek_variable(self):
+        def line(base='𝜓', baseline=42.25, size=6.25, gap=0.8, source_fixed=True):
+            prefix = {'c': base, 'size': 9, 'origin': (0, 40), 'bbox': (0, 32, 6, 41),
+                      'fixed': source_fixed}
+            chars = [prefix]
+            for i, c in enumerate('soil'):
+                x = 6 + gap + 2 * i
+                chars.append({'c': c, 'size': size, 'origin': (x, baseline),
+                              'bbox': (x, 35, x + 2, 44), 'fixed': False})
+            chars.append({'c': ',', 'size': 9, 'origin': (15, 40), 'bbox': (15, 38, 17, 43),
+                          'fixed': False})
+            return chars
+
+        chars = line()
+        protect_greek_variable_subscripts(chars, ''.join(c['c'] for c in chars))
+        self.assertEqual([c['fixed'] for c in chars], [True, True, True, True, True, False])
+
+        for kwargs in ({'base': 'x'}, {'baseline': 40}, {'size': 9}, {'gap': 3},
+                       {'baseline': 37.75}, {'source_fixed': False}):
+            with self.subTest(kwargs=kwargs):
+                chars = line(**kwargs)
+                protect_greek_variable_subscripts(chars, ''.join(c['c'] for c in chars))
+                self.assertFalse(any(c['fixed'] for c in chars[1:]))
+
     def test_two_line_species_name_is_submitted_whole_and_old_plan_still_loads(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

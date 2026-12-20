@@ -25,13 +25,14 @@
 ## 阶段 2：Provider
 
 - [x] Provider 协议与确定性测试 Provider
-- [x] `codex-local`
+- [x] `codex-local` 和 `antigravity-local` 本机 CLI
+- [x] `openai-api` 和 `gemini-api` 官方 API
 - [x] `openai-compatible`
 - [x] `qwen-mt` 专用翻译 Provider 与单片段原子检查点
-- [x] 真实 Provider 领域案例评估与原子 JSON 报告
+- [x] Provider 领域案例评估入口、原子 JSON 报告及 Codex 实测记录
 - [x] 结构化输出、批次和断点测试
 
-完成标准：三个真实 Provider 产生的结果都必须经过同一门禁，且凭据不落盘。
+各 Provider 的译文均须通过同一内容门禁。运行记录保存服务、模型与思考强度等溯源信息，凭据由各 Provider 的本机配置管理。
 
 ## 阶段 3：PDF 流水线
 

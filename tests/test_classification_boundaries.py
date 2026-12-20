@@ -123,7 +123,7 @@ class ClassificationBoundaryTests(unittest.TestCase):
                 page.insert_text((40,125),'We analyse the regional observations.',fontsize=10)
                 doc.save(source)
             old = extract_layout(source,paragraph=True,reading_structure=4)
-            current = extract_layout(source,paragraph=True)
+            current = extract_layout(source,paragraph=True, reading_structure=8)
             self.assertEqual(current['reading_structure_revision'],8)
             for prefix in ('Droughts and heatwaves','KEYWORDS','drought, heatwave'):
                 self.assertEqual(next(b['kind'] for b in old['blocks'] if b['text'].startswith(prefix)),'preserve')

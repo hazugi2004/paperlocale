@@ -1,8 +1,9 @@
 """数值—单位配对回归同时服务GPT/Qwen；不请求网络或改变模型协议。"""
 import unittest
-from paperlocale.contracts import validate_translation, scientific_quantities, unresolved_statistical_denominator
+from paperlocale.contracts import (protected_counts, validate_translation, scientific_quantities,
+                                   unresolved_statistical_denominator)
 from paperlocale.domains import load_domain_pack
-from paperlocale.quantities import find_quantities
+from paperlocale.quantities import find_quantities, standalone_units
 from paperlocale.providers.base import Segment, TranslationContext
 from paperlocale.providers.codex_local import _keyed_request
 
@@ -40,6 +41,35 @@ class QuantityTests(unittest.TestCase):
             with self.subTest(source=source, target=target):
                 self.assertTrue(scientific_quantities(source))
                 self.assertEqual(validate_translation(source,target), [])
+
+    def test_dotted_initials_do_not_require_kelvin_in_prompt_or_contract(self):
+        source = 'The U.K. program and D. K. supported this work.'
+        target = '英国计划和D. K.为该研究提供支持。'
+        self.assertEqual(validate_translation(source, target), [])
+        self.assertEqual(protected_counts(source)['unit']['K'], 0)
+        self.assertEqual(standalone_units(source, exclude_dotted_initials=True), [])
+        self.assertEqual([label for _, _, label in standalone_units(source)], ['K', 'K'])
+
+    def test_dotted_initials_cannot_replace_genuine_kelvin(self):
+        source = 'A grant from the U.K. covered the experiment: ΔT (K), 1 K and K−1.'
+        correct = '英国资助实验：ΔT（开尔文），1开尔文和K−1。'
+        self.assertEqual(validate_translation(source, correct), [])
+        for old, new, category in (
+            ('（开尔文）', '（D. K.）', 'unit'),
+            ('1开尔文', '1摄氏度', 'quantity'),
+            ('K−1', '次', 'unit'),
+        ):
+            with self.subTest(old=old):
+                errors = validate_translation(source, correct.replace(old, new))
+                self.assertTrue(any(error.startswith(category + ' ') for error in errors), errors)
+
+    def test_kelvin_after_statement_ending_in_si_unit_is_not_an_initial(self):
+        source = 'Power is 1 W. K.'
+        self.assertEqual(protected_counts(source)['unit']['K'], 1)
+        self.assertEqual([q.signature for q in scientific_quantities(source)], ['1 W'])
+        self.assertEqual(validate_translation(source, '功率为1瓦。K。'), [])
+        self.assertTrue(any(error.startswith('unit ')
+                            for error in validate_translation(source, '功率为1瓦。')))
 
     def test_omission_wrong_scale_temperature_and_binding_fail(self):
         for source,target in [('50 km','50'), ('500 hPa','500 Pa'), ('10 km','10 m'),
@@ -242,6 +272,82 @@ class QuantityTests(unittest.TestCase):
         self.assertEqual([q.signature for q in scientific_quantities('Fig. 3d–i depicts the 3 d trend.')], ['3 d'])
         self.assertEqual(validate_translation('Fig. 3d–i shows the trends.', '图3d–i展示了变化趋势。'), [])
         self.assertTrue(validate_translation('Fig. 3d–i shows the trends.', '图4d–i展示了变化趋势。'))
+
+    def test_numbered_figure_lists_keep_panels_and_true_quantities(self):
+        source = 'Changes (Figures 9d and 9h) covered 9 d and 9 h using 9 g at 4.5%.'
+        target = '变化（图 9d 和图 9h）覆盖 9 天及 9 小时，样品为 9 克，占 4.5%。'
+        self.assertEqual([q.signature for q in scientific_quantities(source)], ['9 d', '9 h', '9 g', '4.5 %'])
+        self.assertEqual(validate_translation(source, target), [])
+        for removed, replaced, category in [('图 9h', '图 9g', 'figure_panel'), ('图 9h', '图 9', 'figure_panel'),
+                                             ('图 9h', '', 'figure_panel'), ('9 天', '9 小时', 'quantity'),
+                                             ('9 小时', '9 天', 'quantity'), ('9 克', '9 千克', 'quantity'),
+                                             ('4.5%', '4.7%', 'quantity')]:
+            with self.subTest(removed=removed, replaced=replaced):
+                self.assertTrue(any(e.startswith(category + ' ')
+                                    for e in validate_translation(source, target.replace(removed, replaced))))
+        # 版面身份继续使用旧物理量提取路径，兼容已有版面计划和锚点。
+        self.assertEqual([q.signature for q in find_quantities('Figures 9d and 9h')], ['9 d', '9 h'])
+
+    def test_figure_range_and_shorthand_keep_numbers_separate(self):
+        examples = [
+            ('Figs. 10d, f, h show spectral bands.', '图10d、图10f和图10h展示光谱波段。'),
+            ('FIGS. 10d, f and h show spectral bands.', '图10d、f和h展示光谱波段。'),
+            ('Figures S12b and S12f show the range.', '补充图S12b和S12f展示范围。'),
+            ('Figures 7a–7d show the sites.', '图7a至图7d展示站点。'),
+            ('Figures 7a–7d show the sites.', '图7a–d展示站点。'),
+            ('Figure 3 and Figures 7a and 7d show 9 h.', '图3与图7a和图7d展示9小时。'),
+        ]
+        for source, target in examples:
+            with self.subTest(source=source, target=target):
+                self.assertEqual(validate_translation(source, target), [])
+        self.assertEqual([q.signature for q in scientific_quantities('Figures 9d and 9 h later')], ['9 h'])
+        self.assertEqual([q.signature for q in scientific_quantities('Figure 9d and 9h later')], ['9 h'])
+        self.assertTrue(any(e.startswith('figure_panel ') for e in validate_translation(
+            'Figures 7a–7d show the sites.', '图7a及图7d展示站点。')))
+        self.assertTrue(any(e.startswith('figure_panel ') for e in validate_translation(
+            'Figures 7a and 7d are compared; Figure 7d is marked.', '图7a与图7d进行了比较。')))
+        self.assertTrue(any(e.startswith('number ') for e in validate_translation(
+            'Figures 7a and 7d show 7 categories.', '图7a和图7d显示了不同类别。')))
+        self.assertTrue(any(e.startswith('number ') for e in validate_translation(
+            'Figure 3 and Figure 7a show the sites.', '图7a展示了站点。')))
+
+    def test_numbered_panel_parentheses_are_equivalent(self):
+        for source, target in [
+            ('Fig. 3d shows the measurements.', '图3(d)展示了实测量。'),
+            ('Figure 3(d) shows the measurements.', '图3d展示了实测量。'),
+            ('Figures 3d–3f show the measurements.', '图3 （d）至（f）展示了实测量。'),
+            ('Figs. 3(d) and 3(h) show 9 d and 9 h.', '图3d和图3（h）展示了9天与9小时。'),
+        ]:
+            with self.subTest(source=source, target=target):
+                self.assertEqual(validate_translation(source, target), [])
+        self.assertEqual([q.signature for q in scientific_quantities('Figure 3(d) shows 9 d and 9 h.')], ['9 d', '9 h'])
+        self.assertTrue(any(e.startswith('figure_panel ') for e in validate_translation(
+            'Figure 3d shows the measurements.', '图3（h）展示了实测量。')))
+        for damaged in ('图3（d）展示了重建值。', '图3（d）展示了9小时的重建值。'):
+            self.assertTrue(any(e.startswith('quantity ') for e in validate_translation(
+                'Figure 3(d) shows 9 d of reconstructed values.', damaged)))
+
+    def test_spaced_chinese_panels_keep_real_quantities_separate(self):
+        source = 'Figures 7d and 7f show measurements taken over 7 d and 9 h.'
+        target = '图7 d和图7f给出了持续7 d和9 h的测量结果。'
+        self.assertEqual(validate_translation(source, target), [])
+        cases = (
+            ('图7 d', '图7 c', 'figure_panel'),
+            ('图7 d', '图7 day', 'figure_panel'),
+            ('持续7 d和9 h', '持续9 h', 'quantity'),
+            ('持续7 d和9 h', '持续7 d', 'quantity'),
+        )
+        for old, new, category in cases:
+            with self.subTest(old=old, new=new):
+                self.assertTrue(any(e.startswith(category + ' ')
+                                    for e in validate_translation(source, target.replace(old, new))))
+
+        # 同一个 7 既是分图号又是时长。“与”之后的无标签项仍是量值。
+        source = 'See Figure 3 and 7 d of measurements in Figure 7d.'
+        target = '见图3 与 7 d的测量结果（图7 d）。'
+        self.assertEqual(validate_translation(source, target), [])
+        self.assertTrue(any(e.startswith('quantity ') for e in validate_translation(
+            source, target.replace('与 7 d', '与 7 h'))))
 
     def test_gpt_prompt_has_joint_constraints_without_changing_key_schema(self):
         context=TranslationContext('en','zh-CN',load_domain_pack('atmospheric-science'))

@@ -11,6 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ..caption_labels import caption_body, source_caption_label
 from ..contracts import (
     ABBREVIATION_RE, NUMBER_RE, FORMULA_RE, STYLE_RE, glossary_abbreviation_text, match_glossary,
     protected_counts, validate_translation, scientific_quantities, scientific_literal_spans,
@@ -146,7 +147,9 @@ class QwenMTProvider(TranslationProvider):
                 + STYLE_RE.findall(segment.source)
             )
             domain = None if segment.id in context.reference_segment_ids else context.domain
-            counts = protected_counts(segment.source, domain=domain)
+            label = source_caption_label(segment.source) if segment.id in context.caption_segment_ids else None
+            label_end = caption_body(segment.source)[1] if label else 0
+            counts = protected_counts(segment.source, domain=domain, caption=label is not None)
             sentinels: dict[str, str] = {}
             # 与原文里的字面标记隔离；每次出现都使用独立标识，避免重复缩写
             # 被专用翻译模型合并后仍被误判为完整。只做原位置替换，禁止事后补词。
@@ -187,12 +190,17 @@ class QwenMTProvider(TranslationProvider):
                 sentinels.clear()
                 merged: list[tuple[int, int]] = []
                 for start, end in sorted(ranges):
+                    if end <= label_end:
+                        continue
+                    start = max(start, label_end)
                     if merged and start <= merged[-1][1]:
                         merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
                     else:
                         merged.append((start, end))
-                pieces = []
-                cursor = 0
+                # 专用模型只搬运标题的哨兵。恢复时使用由源标签确定的中文图号，
+                # 避免将可翻译的 TABLE 当成普通科学缩写送入专用模型。
+                pieces = [shield(label.chinese)] if label else []
+                cursor = label_end
                 for start, end in merged:
                     pieces.extend((segment.source[cursor:start], shield(segment.source[start:end])))
                     cursor = end
@@ -280,7 +288,7 @@ class QwenMTProvider(TranslationProvider):
             # 标记完整也可能被模型粘到额外数字上，如 20[year] -> 202015。
             # 对还原后的整段运行同一门禁，不能仅凭标记个数就接受候选。
             needs_repair = not valid_markers or bool(
-                validate_translation(segment.source, restored_target, domain)
+                validate_translation(segment.source, restored_target, domain, caption=label is not None)
                 + restored_anchor_errors(restored_target)
             )
             if needs_repair:
@@ -290,7 +298,9 @@ class QwenMTProvider(TranslationProvider):
                 # 经调用方数字/术语/公式门禁。此分支不递归、不切模型。
                 # 恢复阶段把数值、范围、完整单位表达式作为不可拆的原文片段。
                 # 裸单位也在原位保留，防止原先km所在的短间隙再次丢单位。
-                recovery_ranges = spans + quantity_ranges + [(a, b) for a, b, _ in standalone_units(segment.source)]
+                recovery_ranges = spans + quantity_ranges + [
+                    (a, b) for a, b, _ in standalone_units(segment.source, exclude_dotted_initials=True)
+                ]
                 # 括号跨越文字与固定锚点时，片段模型看不到另一半。将原文
                 # 括号同样原位保留，避免各片段自行补齐而产生重复或缺失。
                 recovery_ranges += [m.span() for m in re.finditer(r'[()（）\[\]［］]', segment.source)]

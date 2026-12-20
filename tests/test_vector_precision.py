@@ -296,3 +296,88 @@ class VectorPrecisionTests(unittest.TestCase):
                 self._rewrite_forms(Path(directory),
                     [('Fm0', b'', None), ('Fm1', '.31287', None)],
                     b'q /Fm0 Do Q q /Fm1 Do Q')
+
+    def _placed_clip_pdf(self, path, forms):
+        from pypdf import PdfWriter
+        from pypdf.generic import ArrayObject, DecodedStreamObject
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=600, height=500)
+        xobjects = DictionaryObject()
+        calls = []
+        for name, width, asset, shape, outside in forms:
+            form = DecodedStreamObject()
+            resources = DictionaryObject()
+            form.update({NameObject('/Type'): NameObject('/XObject'),
+                         NameObject('/Subtype'): NameObject('/Form'),
+                         NameObject('/BBox'): ArrayObject([_SourceFloat(v) for v in (0, 0, 600, 500)]),
+                         NameObject('/Resources'): resources})
+            if asset is None:
+                form.set_data(b'')
+            else:
+                # 名称及编号随所在PDF变化，原生XML负载保留图件身份。
+                property_name = NameObject('/Asset' + name[1:])
+                metadata = DecodedStreamObject()
+                metadata.update({NameObject('/Type'): NameObject('/Metadata'),
+                                 NameObject('/Subtype'): NameObject('/XML')})
+                metadata.set_data(asset)
+                properties = DictionaryObject({NameObject('/Metadata'): writer._add_object(metadata),
+                                               NameObject('/Private'): NameObject('/Synthetic')})
+                resources[NameObject('/Properties')] = DictionaryObject({property_name: properties})
+                clip = f'374.584 337.497 {width} .40698 re W n'.encode()
+                form.set_data(outside + f'/PlacedGraphic {property_name} BDC\nq\n'.encode()
+                              + clip + b'\n' + shape + b'\nQ\nEMC\n')
+            xobjects[NameObject(name)] = writer._add_object(form)
+            calls.append(f'q {name} Do Q\n'.encode())
+        page[NameObject('/Resources')] = DictionaryObject({NameObject('/XObject'): xobjects})
+        contents = DecodedStreamObject()
+        contents.set_data(b''.join(calls))
+        page[NameObject('/Contents')] = writer._add_object(contents)
+        with path.open('wb') as output:
+            writer.write(output)
+
+    def test_same_ctm_placed_clip_precision_follows_original_asset_and_native_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, target = Path(directory)/'source.pdf', Path(directory)/'target.pdf'
+            shape = b'374 337 m 376 337 l 376 339 l 374 339 l h f'
+            asset = b'<asset id="clip"/>'
+            # 交换名称与调用顺序。目标 /A 的图件来自源 /B。
+            self._placed_clip_pdf(source, [('/A', '', None, b'', b''),
+                                           ('/B', '.31287', asset, shape, b'')])
+            self._placed_clip_pdf(target, [('/A', '.3128701', asset, shape, b''),
+                                           ('/B', '', None, b'', b'')])
+            before = PdfReader(target).pages[0]['/Resources']['/XObject']['/A'].get_data()
+            evidence = restore_vector_precision(source, target)
+            forms = PdfReader(target).pages[0]['/Resources']['/XObject']
+            self.assertEqual(evidence['form_clip_identities_proven'], 1)
+            self.assertEqual(evidence['ambiguous_forms_unchanged'], 1)
+            self.assertEqual(evidence['rectangles_restored'], 1)
+            self.assertEqual(forms['/A'].get_data().split(), before.replace(b'.3128701', b'.31287').split())
+            self.assertEqual(forms['/B'].get_data(), b'')
+
+    def test_same_ctm_placed_clip_precision_refuses_missing_nonunique_or_partial_proof(self):
+        asset = b'<asset id="clip"/>'
+        shape = b'374 337 m 376 337 l 376 339 l 374 339 l h f'
+        empty = ('/A', '', None, b'', b'')
+        original = ('/B', '.31287', asset, shape, b'')
+        output = ('/C', '.3128701', asset, shape, b'')
+        for label, inputs, result in (
+                ('metadata changed', [empty, original],
+                 ('/C', '.3128701', b'<asset id="new"/>', shape, b'')),
+                ('operator data changed', [empty, original],
+                 ('/C', '.3128701', asset, shape.replace(b'376 337', b'375 337'), b'')),
+                ('duplicate proof even if one clip needs no edit',
+                 [('/A', '.3128701', asset, shape, b''), original], output),
+                ('duplicate asset with another path',
+                 [('/A', '.3128701', asset, shape.replace(b'376 337', b'375 337'), b''), original], output),
+                ('outside clip also needs repair',
+                 [empty, ('/B', '.31287', asset, shape, b'20 20 .31287 .40698 re B\n')],
+                 ('/C', '.3128701', asset, shape, b'20 20 .3128701 .40698 re B\n'))):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                source, target = Path(directory)/'source.pdf', Path(directory)/'target.pdf'
+                self._placed_clip_pdf(source, inputs)
+                self._placed_clip_pdf(target, [result])
+                before = target.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'Ambiguous original Form calls'):
+                    restore_vector_precision(source, target)
+                self.assertEqual(target.read_bytes(), before)

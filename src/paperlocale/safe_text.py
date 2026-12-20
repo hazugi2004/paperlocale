@@ -4,7 +4,7 @@ from .font_geometry import open_source_pdf
 import pymupdf as fitz
 import math
 import re
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 
 def page_pixels(page):
@@ -210,6 +210,153 @@ def verify_fixed_ink(source, written, reference_bytes, protected, editable):
                              'body_overlap_pixels': overlap.histogram()[255]})
     return supported, evidence
 
+
+
+def _table_caption_background(page, footprint):
+    """以原生不透明单色矩形确认表头边带底色，同时保留相交图形的身份。"""
+    paints = {seq for seq, (kind, box) in enumerate(page.get_bboxlog())
+              if kind != 'fill-text' and footprint.intersects(box)}
+    draws, clips = [], []
+    for drawing in page.get_drawings(extended=True):
+        level = drawing['level']
+        while clips and clips[-1][0] >= level:
+            clips.pop()
+        if drawing['type'] == 'clip':
+            clips.append((level, drawing['scissor']))
+        if drawing.get('seqno') in paints:
+            # 显示列表的路径框可能大于实际裁切。只有明确位于裁切外的
+            # 原生绘制可排除，例如其他表格行的局部源对象恢复。
+            if any(not footprint.intersects(scissor) for _, scissor in clips):
+                paints.remove(drawing['seqno'])
+            else:
+                draws.append(drawing)
+    # 必须覆盖整个差异框。容许同色底框接边，不吸收表线、图像、透明组或着色。
+    if ({d['seqno'] for d in draws} != paints or not draws
+            or any(d['type'] != 'f' or d['level'] != 0 or d['fill_opacity'] != 1
+                   or d.get('layer') or len(d['items']) != 1 or d['items'][0][0] != 're'
+                   for d in draws)
+            or not any(d['rect'].contains(footprint) for d in draws)):
+        return None
+    colors = {d['fill'] for d in draws}
+    if len(colors) != 1:
+        return None
+    [color] = colors
+    return tuple(int(component * 255) for component in color), [
+        (tuple(d['rect']), d['items'][0][2], d['even_odd'], d['fill']) for d in draws]
+
+
+def verify_adjacent_text_erasure(source, original, reference, written, region, editable, *, captions=()):
+    """核验保护区内，是否只有相邻待译原字形被安全删除。"""
+    from .diagnostics import LocatedError
+    from .font_geometry import source_anchor_ink_rectangles, source_anchor_masks
+
+    table = region.get('kind') == 'table'
+    if not table and (region.get('kind') != 'preserve'
+                      or region.get('preserve_reason') or not region.get('parts')):
+        return False
+    number, rect = region['page'], fitz.Rect(region['rect'])
+    caption_ids = {
+        block['id'] for block in captions
+        if block['page'] == number and block['kind'] == 'caption'
+        and re.match(r'(?i)(?:Extended Data\s+)?Table\s+[A-Z]?\d+\b', block.get('text', ''))
+        and block['rect'][1] < rect.y0 < block['rect'][3] < rect.y1
+        and rect.intersects(block['rect'])
+    } if table else set()
+    if table and len(caption_ids) != 1:
+        return False
+    retained = {'page': number, 'chars': [
+        char for part in region.get('parts', ()) for char in part.get('chars', ())]}
+    neighbors = {'page': number, 'chars': [
+        char for part in editable if part['page'] == number and rect.intersects(part['rect'])
+        and (not table or part.get('source_block') in caption_ids)
+        for char in part.get('chars', ())]}
+    if (not table and not retained['chars']) or not neighbors['chars']:
+        return False
+
+    known_origins = {(ord(char['text']), tuple(char['origin']))
+                     for part in (retained, neighbors) for char in part['chars']
+                     if len(char['text']) == 1}
+    source_paints = original.get_bboxlog()
+    source_glyphs = [glyph for span in original.get_texttrace() for glyph in span['chars']
+                     if not chr(glyph[0]).isspace()]
+    caption_ink = source_anchor_ink_rectangles(original, neighbors['chars'], {}) if table else None
+    if table and not caption_ink:
+        return False
+
+    for scale in (2, 4):
+        bounds = tuple(math.ceil(value * scale - .5) for value in rect)
+
+        def pixels(page):
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+            return Image.frombytes('RGB', (pixmap.width, pixmap.height), pixmap.samples).crop(bounds)
+
+        source_pixels, erased_pixels, final_pixels = pixels(original), pixels(reference), pixels(written)
+        # 表内其他像素逐值与原件比较。清除底稿可能随后恢复源图元的
+        # 字距或数值精度，只在确认由表题覆盖过的像素上要求等于底稿。
+        if not table and final_pixels.tobytes() != erased_pixels.tobytes():
+            return False
+        red, green, blue = ImageChops.difference(source_pixels, final_pixels).split()
+        difference = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+        if not (changed := difference.getbbox()):
+            continue
+
+        # 每个变化像素都须属于相邻的待译字形。表题只允许覆盖已经逐页
+        # 证明是同一组原生单色底框的位置，真实表线和表内字形始终得以保护。
+        left, top, right, bottom = changed
+        footprint = fitz.Rect((bounds[0] + left) / scale, (bounds[1] + top) / scale,
+                              (bounds[0] + right) / scale, (bounds[1] + bottom) / scale)
+        if any(footprint.intersects(glyph[3]) and (glyph[0], tuple(glyph[2])) not in known_origins
+               for glyph in source_glyphs):
+            return False
+
+        if table:
+            background = _table_caption_background(original, footprint)
+            if (background is None or background != _table_caption_background(reference, footprint)
+                    or background != _table_caption_background(written, footprint)):
+                return False
+            color, _ = background
+        else:
+            if any(kind != 'fill-text' and footprint.intersects(box) for kind, box in source_paints):
+                return False
+            fixed_masks, fixed_supported = source_anchor_masks(source, [retained], scale=scale)
+            if fixed_supported != {0}:
+                return False
+            fixed_ink = fixed_masks[number].crop(bounds).point(lambda value: 255 if value else 0)
+            if ImageChops.multiply(difference, fixed_ink).getbbox():
+                return False
+            color = (255, 255, 255)
+
+        if table:
+            # 独立回放的字体提示可能使轮廓边缘差一个采样值。表题路径
+            # 用原轮廓逐字外接框的像素覆盖，并要求每个变化像素都精确
+            # 还原为相同源底色。其他字形与图形已由原显示列表排除。
+            editable_ink = Image.new('L', difference.size)
+            mask = ImageDraw.Draw(editable_ink)
+            for box in caption_ink:
+                if box.is_empty:
+                    continue
+                x0, y0, x1, y1 = box * scale
+                mask.rectangle((math.floor(x0) - bounds[0] - 1, math.floor(y0) - bounds[1] - 1,
+                                math.ceil(x1) - bounds[0], math.ceil(y1) - bounds[1]), fill=255)
+        else:
+            edit_masks, edit_supported = source_anchor_masks(source, [neighbors], scale=scale)
+            if edit_supported != {0}:
+                return False
+            editable_ink = edit_masks[number].crop(bounds).point(lambda value: 255 if value else 0)
+        if ImageChops.multiply(difference, ImageChops.invert(editable_ink)).getbbox():
+            return False
+        changed_only = difference.point(lambda value: 255 if value else 0)
+        backdrop = Image.new('RGB', erased_pixels.size, color)
+        if any(Image.composite(img, backdrop, changed_only).tobytes() != backdrop.tobytes()
+               for img in (erased_pixels, final_pixels)):
+            return False
+
+    # 双档光栅逐值比较后再读回固定字符，防止外观相同而文本层被替换。
+    try:
+        verify_text_erased(written, [neighbors] if table else [], [] if table else [retained])
+    except LocatedError:
+        return False
+    return True
 
 def region_pixels(image, rect):
     # 整页144dpi取样中，用像素中心确定归属；向外取整会把保护框外
@@ -439,8 +586,26 @@ def verify_text_erased(page, editable, protected):
     for c in chars:
         x, y = (math.floor(v * 1000) for v in c['origin'])
         cells.setdefault((c['c'], x, y), []).append(c)
+    drawn = None
     def present(char):
+        nonlocal drawn
         x, y = (math.floor(v * 1000) for v in char['origin'])
+        if evidence := char.get('source_trace'):
+            # MuPDF 可能把独立绘制的数学帽符投影到前一正文词的尾点。
+            # 删除此词后投影位置会变，故正反核验都使用原绘制字体、GID
+            # 和真实坐标，普通字形仍用 rawdict。
+            if drawn is None:
+                drawn = {}
+                for span in page.get_texttrace():
+                    if span['type'] != 0 or not span['opacity']:
+                        continue
+                    for code, gid, origin, _ in span['chars']:
+                        xx, yy = (math.floor(v * 1000) for v in origin)
+                        drawn.setdefault((code, span['font'], gid, xx, yy), []).append(origin)
+            key = (ord(char['text']), evidence['font'], evidence['gid'])
+            return any(max(abs(a - b) for a, b in zip(origin, char['origin'])) < .001
+                       for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                       for origin in drawn.get((*key, x + dx, y + dy), ()))
         return any(max(abs(a - b) for a, b in zip(c['origin'], char['origin'])) < .001
                    for dx in (-1, 0, 1) for dy in (-1, 0, 1)
                    for c in cells.get((char['text'], x + dx, y + dy), []))
@@ -460,7 +625,7 @@ def verify_text_erased(page, editable, protected):
                            missing, 'preservation')
 
 
-def prepare_source_layer(source, editable, protected, erase_regions):
+def prepare_source_layer(source, editable, protected, erase_regions, *, captions=(), local_tables=None):
     """在模型调用前实际删除一次正文，验证固定字符，并返回可直接写入的源层。
 
     只在内存副本操作；恢复原字体程序后返回 PDF 字节，不改原 PDF。
@@ -469,6 +634,7 @@ def prepare_source_layer(source, editable, protected, erase_regions):
     """
     from .font_geometry import open_source_for_editing, restore_source_fonts
     from .text_filter import apply_text_redactions
+    from .vector_precision import restore_redaction_text_positions
     document, original_fonts = open_source_for_editing(source)
     with document, open_source_pdf(source) as original:
         from .source_watermarks import background_layers, set_page_stream, restore_background, verify_backgrounds
@@ -480,15 +646,30 @@ def prepare_source_layer(source, editable, protected, erase_regions):
                 page = document.reload_page(page)
             if not edits and number not in layers:
                 continue
-            for part in (p for p in erase_regions if p['page'] == number):
+            page_erases = [p for p in erase_regions if p['page'] == number]
+            fixed = [p for p in protected if p['page'] == number]
+            for part in page_erases:
                 page.add_redact_annot(fitz.Rect(part['rect']), fill=False, cross_out=False)
-            # 文字清除同时处理密集图片与嵌套插图，随后按源位置核验每个固定字符。
+            # 修正可由原生内容流证明的游标重置丢失后，再按原坐标核验固定字。
             apply_text_redactions(page)
-            verify_text_erased(page, edits, [p for p in protected if p['page'] == number])
+            restore_redaction_text_positions(original, document, edits, fixed, page_erases,
+                                             watermarks=layers, before_verify_page=number)
+            verify_text_erased(page, edits, fixed)
             restore_default_color_spaces(page, original[number - 1])
             if number in layers:
                 restore_background(page, original[number-1], layers[number])
         restore_source_fonts(document, original_fonts)
+        repaired = restore_redaction_text_positions(original, document, editable, protected, erase_regions,
+                                                   watermarks=layers, captions=captions)
+        for number in repaired:
+            verify_text_erased(document[number - 1], [p for p in editable if p['page'] == number],
+                               [p for p in protected if p['page'] == number])
+        if local_tables:
+            from .local_table_precision import restore_local_table_precision
+            restore_local_table_precision(original, document, local_tables, erase_regions)
+            for number in local_tables:
+                verify_text_erased(document[number - 1], [p for p in editable if p['page'] == number],
+                                   [p for p in protected if p['page'] == number])
         verify_backgrounds(original, document)
         return document.tobytes(garbage=0, deflate=True)
 
@@ -548,7 +729,11 @@ def restore_changed_isolated_regions(page, source_page, editable, protected):
         remaining = page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=rect, alpha=True, annots=False)
         if any(remaining.samples[3::4]):
             page.draw_rect(rect, color=None, fill=(1, 1, 1), width=0)
-        form = page.show_pdf_page(rect, source_page.parent, source_page.number, clip=rect, keep_proportion=False)
+        # 视觉裁剪只设置 Form 的 BBox。有些阅读器仍会从整页 Form 抽取
+        # 正文或页边声明。写入前先物理裁剪独立的源页面，消除框外文字。
+        with fitz.open() as clipped:
+            _clip_native_source(clipped, source_page, rect)
+            form = page.show_pdf_page(rect, clipped, 0, clip=rect, keep_proportion=False)
         group_type, group = source_page.parent.xref_get_key(source_page.xref, 'Group')
         if group_type != 'null':
             # 真实透明插图在普通 Form 中重放会把底色参与混合两次，产生
@@ -562,3 +747,171 @@ def restore_changed_isolated_regions(page, source_page, editable, protected):
     # 本函数也调用了删除引擎，可能再次清理 Default* 资源。
     restore_default_color_spaces(page, source_page)
     return True
+
+
+def _clip_native_source(document, source_page, rect):
+    """生成独立的可抽取原生片段，保留裁框内的墨迹和源文字位置。"""
+    def copy_page():
+        document.insert_pdf(source_page.parent, from_page=source_page.number,
+                            to_page=source_page.number, links=False, annots=False)
+        page = document[0]
+        if page.rect != source_page.rect or page.transformation_matrix != source_page.transformation_matrix:
+            raise ValueError('原生重放无法核对源页面坐标系')
+        return page
+
+    page = copy_page()
+    old = _clip_glyphs(source_page, rect)
+    if not old and not any(paint in {'fill-text', 'stroke-text'} and fitz.Rect(bounds).intersects(rect)
+                           for paint, bounds in source_page.get_bboxlog()):
+        # 无文字的出版社图件不必重新编码原矢量路径、着色或透明组。
+        # 只有绘制日志确认裁框不接触原文字时，才直接移除复制页的文字显示指令。
+        _remove_source_text_paints(page)
+        page = document.reload_page(page)
+    elif hasattr(fitz.Page, 'clip_to_rect'):
+        page.clip_to_rect(rect)
+        page = document.reload_page(page)
+        if not _clip_matches_source(source_page, page, rect, old):
+            # 原生裁剪可能重写合法字距。重新复制未改动的源页，仅删除
+            # 能按实际绘制轨迹确认在裁框以外的完整文字运算组。
+            document.delete_page(0)
+            page = copy_page()
+            _remove_disjoint_source_text(page, rect)
+            page = document.reload_page(page)
+    else:
+        _remove_disjoint_source_text(page, rect)
+        page = document.reload_page(page)
+    if not _clip_matches_source(source_page, page, rect, old):
+        raise ValueError(f'第{source_page.number+1}页原生重放裁剪改变了源片段或仍含框外文字')
+
+
+def _clip_matches_source(source_page, page, rect, old):
+    new = _clip_glyphs(page, rect)
+    if len(old) != len(new) or any(
+        a[:3] != b[:3] or any(abs(x - y) > .002 for x, y in zip(a[3], b[3]))
+        for a, b in zip(old, new)
+    ):
+        return False
+    if any(fitz.Point(glyph[2]) not in rect and not fitz.Rect(glyph[3]).intersects(rect)
+           for span in page.get_texttrace() for glyph in span['chars']):
+        return False
+    for scale in (2, 4):
+        matrix = fitz.Matrix(scale, scale)
+        a, b = (p.get_pixmap(matrix=matrix, clip=rect, annots=False) for p in (source_page, page))
+        if a.irect != b.irect or a.samples != b.samples:
+            return False
+    return True
+
+
+def _remove_source_text_paints(page):
+    """按源 PDF 语法删除显示文字的指令，逐字节保留其他绘制语句。"""
+    from .source_watermarks import set_page_stream
+    from .vector_precision import _operations
+
+    def filtered(data):
+        cuts = []
+        for operands, operation, start, end, _ in _operations(data):
+            if operation in {b"'", b'"'} or (operation == b'Tr' and operands[0] >= 4):
+                raise ValueError('原生重放无法安全删除影响裁剪状态的文字指令')
+            if operation in {b'Tj', b'TJ'}:
+                cuts.append((start, end))
+        for start, end in reversed(cuts):
+            data = data[:start] + b'\n' + data[end:]
+        return data
+
+    document = page.parent
+    set_page_stream(page, filtered(page.read_contents()))
+    for ref in {xref for xref, _, _, _ in page.get_xobjects()}:
+        data = document.xref_stream(ref)
+        if (trimmed := filtered(data)) != data:
+            document.update_stream(ref, trimmed)
+
+
+def _remove_disjoint_source_text(page, rect):
+    """逐组绑定剪裁前的原生绘制字形，只删完全处于框外的显示指令。"""
+    from collections import defaultdict
+    from .source_watermarks import set_page_stream
+    from .vector_precision import _operations
+
+    data = page.read_contents()
+    groups = []
+    active, text_object = None, False
+    for args, op, start, end, _ in _operations(data):
+        if op in {b"'", b'"'} or (op == b'Tr' and args[0] >= 4):
+            raise ValueError('原生重放无法确认文字移动或裁剪状态')
+        if op in {b'BT', b'ET'}:
+            text_object = op == b'BT'
+        if op in {b'BT', b'ET', b'Tm', b'Td', b'TD', b'T*'}:
+            # 相对换行也只依赖行矩阵。新的文字运算组不依赖上一组的字距。
+            active = None
+        if op in {b'Tj', b'TJ'}:
+            if not text_object:
+                raise ValueError('原生重放遇到文字对象以外的字形显示指令')
+            if active is None:
+                active = []
+                groups.append(active)
+            active.append((start, end, op))
+        if op == b'Do':
+            if text_object:
+                raise ValueError('原生重放遇到内嵌在文字对象中的绘制资源')
+            groups.append([(start, end, op)])
+    prefix = 'PaperLocaleNativeCrop'
+    # 仅在用于读取真实字形的临时 PDF 中为每组设置独立且可见的图层。
+    # 不将图层、包装操作、重编码字符串或数字写入候选源片段。
+    with fitz.open(stream=page.parent.tobytes(), filetype='pdf') as scratch:
+        tagged = scratch[0]
+        kind, value = scratch.xref_get_key(tagged.xref, 'Resources')
+        owner, key = (int(value.split()[0]), '') if kind == 'xref' else (tagged.xref, 'Resources/')
+        kind, value = scratch.xref_get_key(owner, key+'Properties')
+        if kind == 'xref':
+            owner, key = int(value.split()[0]), ''
+        else:
+            if kind == 'null':
+                scratch.xref_set_key(owner, key+'Properties', '<<>>')
+            key += 'Properties/'
+        if any(layer['name'].startswith(prefix) for layer in scratch.get_ocgs().values()):
+            raise ValueError('原生重放的临时图层名与源 PDF 冲突')
+        operations = []
+        named = {}
+        for index, group in enumerate(groups):
+            name = f'{prefix}{index}'
+            if scratch.xref_get_key(owner, key+name)[0] != 'null':
+                raise ValueError('原生重放的临时属性名与源 PDF 冲突')
+            ref = scratch.add_ocg(name)
+            scratch.xref_set_key(owner, key+name, f'{ref} 0 R')
+            named[name] = group
+            operations.extend((start, end, name) for start, end, _ in group)
+        marked = data
+        for start, end, name in sorted(operations, reverse=True):
+            marked = (marked[:start] + f'\n/OC /{name} BDC\n'.encode('ascii') + marked[start:end]
+                      + b'\nEMC\n' + marked[end:])
+        set_page_stream(tagged, marked)
+        tagged = scratch.reload_page(tagged)
+        if _clip_glyphs(page, page.rect) != _clip_glyphs(tagged, tagged.rect):
+            raise ValueError('原生重放无法稳定绑定源字形和 PDF 显示指令')
+        painted = defaultdict(list)
+        for span in tagged.get_texttrace():
+            if span['layer'] not in named and span['chars']:
+                raise ValueError('原生重放有未绑定到显示指令的源字形')
+            painted[span['layer']].extend(span['chars'])
+        draw_kinds = defaultdict(set)
+        for draw, _, name in tagged.get_bboxlog(layers=True):
+            draw_kinds[name].add(draw)
+    removed = []
+    for name, group in named.items():
+        glyphs = painted[name]
+        if glyphs and all(fitz.Point(c[2]) not in rect and not fitz.Rect(c[3]).intersects(rect) for c in glyphs):
+            # 独立 Form 仅在本次调用只绘制文字时才能作为一个整体删掉。
+            if group[0][2] == b'Do' and (
+                not draw_kinds[name] or draw_kinds[name] - {'fill-text', 'stroke-text', 'ignore-text'}
+            ):
+                continue
+            removed.extend((start, end) for start, end, _ in group)
+    for start, end in sorted(removed, reverse=True):
+        data = data[:start] + b'\n' + data[end:]
+    set_page_stream(page, data)
+
+
+def _clip_glyphs(page, rect):
+    # 部分边缘字形的原点在框外，真正落入裁框的墨迹仍须由像素检查保护。
+    return [(glyph[:2], span['font'], tuple(span['color']), (*glyph[2], *glyph[3]))
+            for span in page.get_texttrace() for glyph in span['chars'] if fitz.Point(glyph[2]) in rect]

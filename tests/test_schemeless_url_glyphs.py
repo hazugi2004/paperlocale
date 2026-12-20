@@ -40,7 +40,7 @@ class SchemelessUrlGlyphsTests(unittest.TestCase):
             self.assertIn('www. europe-', legacy['source'])
             plan = extract_layout(source, paragraph=True)
             unit, = units_from_plan(plan, paragraph=True)
-            self.assertEqual(plan['url_group_revision'], 2)
+            self.assertEqual(plan['url_group_revision'], 4)
             self.assertEqual(old['url_group_revision'], 1)
             self.assertIn('{v0}', unit['source'])
             self.assertNotIn('www.', unit['source'])

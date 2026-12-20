@@ -5,12 +5,188 @@ import unittest
 
 import pymupdf as fitz
 
-from paperlocale.source_layout import extract_layout, units_from_plan
+from paperlocale.source_layout import extract_layout, load_plan, save_json, units_from_plan
 from paperlocale.paragraph_layout import (bind_inline_glyphs, fit_paragraph, links_equal,
                                          relocate_links, wrap_citation_anchors)
 
 
 class NativeUrlWrapTests(unittest.TestCase):
+    def test_printed_hyphen_only_joins_complete_native_url(self):
+        prefix, path = 'https://example.test/', 'status/'
+        uri = prefix + path + 'QAUX-7'
+        for spelling, target, covers_path, accepted in (
+                ('QAUX‐7', uri, True, True),
+                ('QAUX‐7', uri + '/details', True, False),
+                ('QAUX‐7', uri, False, False),
+                ('QAUX–7', uri, True, False)):
+            with self.subTest(spelling=spelling, target=target, covers_path=covers_path), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'archive.pdf'
+                with fitz.open() as document:
+                    page = document.new_page(width=430, height=340)
+                    font = fitz.Font('cjk')
+                    page.insert_font(fontname='Original', fontbuffer=font.buffer)
+                    for y, text in ((70, 'Some public data can be obtained from this archive ('),
+                                    (82, prefix),
+                                    (94, path + spelling + '). Additional information follows.'),
+                                    (106, 'This paragraph also describes the sources used in the study.')):
+                        page.insert_text((40, y), text, fontname='Original', fontsize=9)
+                    for label in (prefix, (path if covers_path else '') + spelling):
+                        rect, = page.search_for(label)
+                        page.insert_link({'kind': fitz.LINK_URI, 'from': rect, 'uri': target})
+                    document.save(source)
+
+                # 旧计划仍以原修订复核，原来可译的路径和占位保持不变。
+                old = extract_layout(source, paragraph=True, url_groups=2)
+                plan_path = source.with_suffix('.json')
+                save_json(plan_path, old)
+                loaded_old, _ = load_plan(source, plan_path, paragraph=True)
+                self.assertEqual(loaded_old, old)
+                legacy, = units_from_plan(old, paragraph=True)
+                self.assertIn(path, legacy['source'])
+
+                plan = extract_layout(source, paragraph=True)
+                self.assertEqual(plan['url_group_revision'], 4)
+                save_json(plan_path, plan)
+                loaded_plan, _ = load_plan(source, plan_path, paragraph=True)
+                self.assertEqual(loaded_plan, plan)
+                unit, = units_from_plan(plan, paragraph=True)
+                self.assertEqual(path in unit['source'], not accepted)
+                if not accepted:
+                    self.assertEqual(unit['source'], legacy['source'])
+                    continue
+                self.assertEqual(unit['source'].count('{v0}'), 1)
+                bind_inline_glyphs(source, [unit])
+                anchor, = unit['anchors']
+                self.assertEqual(anchor['text'], prefix + path + spelling + ')')
+                self.assertEqual([f['text'] for f in anchor['url_fragments']], [prefix, path, spelling + ')'])
+                placements = fit_paragraph(unit, '公开资料见（{v0}。后续有其他说明。',
+                                           fitz.Font('china-s'), unit['frames'][0]['size'], None)
+                with fitz.open(source) as original, fitz.open(source) as output:
+                    links = relocate_links(output, original, placements)[1]
+                    self.assertEqual({link['uri'] for link in links}, {uri})
+                    chars = []
+                    for item in placements:
+                        if not (inline := item.get('inline_anchor')):
+                            continue
+                        for glyph in inline['glyphs']:
+                            chars.append(glyph['text'])
+                            rect = fitz.Rect(glyph['rect'])
+                            center = (rect.tl + rect.br) * .5 + fitz.Point(item['shift'])
+                            self.assertEqual(any(center in l['from'] for l in links), glyph['text'] != ')')
+                self.assertEqual(''.join(chars), prefix + path + spelling + ')')
+
+    def test_split_scheme_requires_a_complete_uri_in_adjacent_native_annotations(self):
+        scheme, tail = 'https:', '//example.test/projects/data'
+        uri = scheme + tail
+        for case in ('complete', 'partial-prefix', 'missing-prefix', 'duplicate-prefix',
+                     'different-destination', 'incomplete-uri', 'interrupted'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'split-scheme.pdf'
+                with fitz.open() as document:
+                    page = document.new_page(width=430, height=340)
+                    tail_y = 106 if case == 'interrupted' else 94
+                    lines = [(70, 'Some public data can be obtained from this archive'), (82, '(' + scheme)]
+                    if case == 'interrupted':
+                        lines.append((94, 'Additional native prose intervenes.'))
+                    lines.extend([(tail_y, tail + ')'), (tail_y + 12, 'See the archive for additional information.')])
+                    for y, line in lines:
+                        page.insert_text((40, y), line, fontname='tiro', fontsize=9)
+                    target = uri + '/files' if case == 'incomplete-uri' else uri
+                    prefix_box, = page.search_for(scheme)
+                    tail_box, = page.search_for(tail)
+                    if case == 'partial-prefix':
+                        prefix_box.x1 -= 7
+                    if case != 'missing-prefix':
+                        page.insert_link({'kind': fitz.LINK_URI, 'from': prefix_box, 'uri': target})
+                    if case == 'duplicate-prefix':
+                        page.insert_link({'kind': fitz.LINK_URI, 'from': prefix_box + (0, -1, 0, 0),
+                                          'uri': target})
+                    page.insert_link({'kind': fitz.LINK_URI, 'from': tail_box,
+                                      'uri': uri + '/other' if case == 'different-destination' else target})
+                    document.save(source)
+
+                plan_path = source.with_suffix('.json')
+                legacy = extract_layout(source, paragraph=True, url_groups=3)
+                save_json(plan_path, legacy)
+                restored, _ = load_plan(source, plan_path, paragraph=True)
+                self.assertEqual(restored, legacy)
+                old_units = units_from_plan(legacy, paragraph=True)
+                self.assertTrue(any('(https:' in unit['source'] for unit in old_units))
+                current = extract_layout(source, paragraph=True)
+                save_json(plan_path, current)
+                restored, _ = load_plan(source, plan_path, paragraph=True)
+                self.assertEqual(restored, current)
+                units = units_from_plan(current, paragraph=True)
+                if case != 'complete':
+                    self.assertEqual([unit['source'] for unit in units], [unit['source'] for unit in old_units])
+                    continue
+
+                unit, = units
+                self.assertNotIn(scheme, unit['source'])
+                bind_inline_glyphs(source, units)
+                anchor, = unit['anchors']
+                self.assertEqual(anchor['text'], '(' + uri + ')')
+                self.assertEqual([a['text'] for a in anchor['url_fragments']], ['(' + scheme, tail + ')'])
+                placements = fit_paragraph(unit, '可在{v0}下载数据。', fitz.Font('china-s'), 9, None)
+                with fitz.open(source) as original, fitz.open(source) as output:
+                    expected = relocate_links(output, original, placements)[1]
+                    data = output.tobytes()
+                with fitz.open(stream=data, filetype='pdf') as written:
+                    links = written[0].get_links()
+                    self.assertEqual(len(links), 2)
+                    self.assertTrue(links_equal(expected, links))
+                    for link in links:
+                        self.assertEqual(written.xref_get_key(link['xref'], 'A/URI'), ('string', uri))
+                glyphs = []
+                for item in placements:
+                    if not (inline := item.get('inline_anchor')):
+                        continue
+                    for glyph in inline['glyphs']:
+                        char = glyph['text']
+                        glyphs.append(char)
+                        box = fitz.Rect(glyph['rect'])
+                        center = (box.tl + box.br) * .5 + fitz.Point(item['shift'])
+                        self.assertEqual(sum(center in link['from'] for link in links), int(char not in '()'))
+                self.assertEqual(''.join(glyphs), '(' + uri + ')')
+
+    def test_complete_doi_with_sentence_period_outside_original_link(self):
+        uri = 'https://doi.org/10.1000/fig12345'
+        for matching_uri, full_box in ((True, True), (False, True), (True, False)):
+            with self.subTest(matching_uri=matching_uri, full_box=full_box), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'doi-period.pdf'
+                with fitz.open() as document:
+                    page = document.new_page(width=350, height=300)
+                    page.insert_text((40, 90), 'Extended data are available at', fontsize=9, fontname='tiro')
+                    page.insert_text((40, 102), uri+'.', fontsize=9, fontname='tiro')
+                    target = uri if matching_uri else uri+'9'
+                    page.insert_link({'kind': fitz.LINK_URI, 'from': fitz.Rect(130, 80, 135, 92), 'uri': target})
+                    box, = page.search_for(uri)
+                    if not full_box:
+                        box.x1 -= 6
+                    page.insert_link({'kind': fitz.LINK_URI, 'from': box, 'uri': target})
+                    document.save(source)
+                unit, = units_from_plan(extract_layout(source, paragraph=True), paragraph=True)
+                self.assertEqual(unit['source'].count('{v0}'), 1)
+                bind_inline_glyphs(source, [unit])
+                anchor, = unit['anchors']
+                self.assertEqual(anchor['text'], uri+'.')
+                if not (matching_uri and full_box):
+                    self.assertNotIn('source_url', anchor)
+                    continue
+                self.assertEqual(anchor['source_url'], uri)
+                self.assertEqual(anchor['glyphs'][-1]['text'], '.')
+                placements = fit_paragraph(unit, '本文的扩展数据见{v0}', fitz.Font('china-s'), 9, None)
+                moved = [p for p in placements if 'inline_anchor' in p]
+                self.assertEqual(''.join(item['inline_anchor']['text'] for item in moved), uri+'.')
+                self.assertEqual({p['font_size'] for p in placements}, {9})
+                self.assertEqual({p['inline_anchor']['body_baseline'] for p in moved}, {anchor['baseline']})
+                with fitz.open(source) as original, fitz.open(source) as output:
+                    links = relocate_links(output, original, placements)[1]
+                    self.assertEqual({link['uri'] for link in links}, {uri})
+                    protected_period = fitz.Rect(moved[-1]['inline_anchor']['glyphs'][-1]['rect'])
+                    center = (protected_period.tl+protected_period.br)*.5+fitz.Point(moved[-1]['shift'])
+                    self.assertFalse(any(center in link['from'] for link in links))
+
     def test_parenthesized_link_keeps_query_continuation_in_visual_reading_order(self):
         first = 'https://scholar.google.com/scholar?hl=en&as_sdt=2005&'
         middle = 'sciodt=0%2C5&cites=18403910731188548420&scipsc='
@@ -197,3 +373,61 @@ class NativeUrlWrapTests(unittest.TestCase):
         anchors, tokens = wrap_citation_anchors(unit, ['{v0}'])
         self.assertEqual(anchors, [anchor])
         self.assertEqual(tokens, ['{v0}'])
+
+    def test_fixed_url_tail_proves_its_own_baseline_and_excludes_outer_punctuation(self):
+        prefix = 'https://example.test/archive/'
+        suffix = 'reports(a)'
+        uri = prefix + suffix
+        for linked_uri, adjacent, accepted in ((uri, True, True), (uri+'x', True, False),
+                                               (uri, False, False)):
+            with self.subTest(linked_uri=linked_uri, adjacent=adjacent), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'fixed-url-tail.pdf'
+                with fitz.open() as doc:
+                    page = doc.new_page(width=350, height=260)
+                    page.insert_text((40, 80), 'Observations are available from the archive:',
+                                     fontname='tiro', fontsize=10)
+                    page.insert_text((40, 92), prefix, fontname='tiro', fontsize=10)
+                    page.insert_text((40, 104), suffix+').', fontname='tiro', fontsize=10)
+                    # 出版社把完整两行及句读都放在一条原生链接注释内。
+                    page.insert_link({'kind': fitz.LINK_URI, 'from': fitz.Rect(39, 81, 255, 108),
+                                      'uri': linked_uri})
+                    doc.save(source)
+                with fitz.open(source) as document:
+                    parts = []
+                    for block in document[0].get_text('rawdict')['blocks']:
+                        for line in block.get('lines', []):
+                            span, = line['spans']
+                            chars = [{'text': c['c'], 'rect': c['bbox'], 'origin': c['origin']}
+                                     for c in span['chars']]
+                            parts.append({'page': 1, 'text': ''.join(c['text'] for c in chars),
+                                          'rect': span['bbox'], 'size': span['size'],
+                                          'baseline': span['origin'][1], 'chars': chars})
+                prose, start, tail = parts
+                unit = {'id': 'fixed-url-tail', 'kind': 'body', 'anchors': [start, tail],
+                        'source': prose['text'] + ' {v0}{v1}', 'blocks': ['source'],
+                        'slots': [[prose], [] if adjacent else [prose], []],
+                        'frames': [{'page': 1, 'rect': [39, 68, 256, 111], 'size': 10,
+                                    'leading': 12, 'weight': 85, 'bold': False, 'indent': 0}]}
+                bind_inline_glyphs(source, [unit])
+                self.assertEqual(start['source_url'], linked_uri)
+                if not accepted:
+                    self.assertNotIn('source_url', tail)
+                    continue
+                self.assertEqual(tail['source_url'], uri)
+                placements = fit_paragraph(unit, '观测资料可见档案网站{v0}{v1}', fitz.Font('china-s'), 8, None)
+                item, = [p for p in placements if p.get('inline_anchor', {}).get('text') == suffix+').']
+                bound = item['inline_anchor']
+                self.assertEqual(bound['body_baseline'], tail['baseline'])
+                self.assertEqual(''.join(g['text'] for g in bound['glyphs']), suffix+').')
+                with fitz.open(source) as original, fitz.open(source) as rendered:
+                    expected = relocate_links(rendered, original, placements)[1]
+                    with fitz.open(stream=rendered.tobytes(), filetype='pdf') as reopened:
+                        links = reopened[0].get_links()
+                        self.assertTrue(links_equal(expected, links))
+                        self.assertEqual({link['uri'] for link in links}, {uri})
+                    shift = fitz.Point(item['shift'])
+                    centers = [(box.tl + box.br) * .5 + shift for g in bound['glyphs']
+                               for box in (fitz.Rect(g['rect']),)]
+                    self.assertTrue(any(all(center in link['from'] for center in centers[:-2])
+                                        for link in links))
+                    self.assertFalse(any(center in link['from'] for center in centers[-2:] for link in links))

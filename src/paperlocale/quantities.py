@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 import re
 
@@ -44,16 +45,27 @@ _VALUES = re.compile(rf'(?<![A-Za-z0-9_./])(?P<a>{_NUM})(?:\s*[–—~-]\s*(?P<b
 _NON_CJK_LETTER = re.compile(r'[^\W\d_\u3400-\u9fff]')
 _GWP_ABBREVIATION = re.compile(r'GWP(?![^\W\u3400-\u9fff])')
 _BARE = {'m', 'km', 'cm', 'mm', 'kg', 'Pa', 'hPa', 'kPa', 'K', '°C', '°F', '°', '%', 'ppm', 'ppb'}
+_DOTTED_KELVIN_INITIAL = re.compile(
+    r'(?<![^\W\u3400-\u9fff])(?P<first>[A-Z])[.．][ \t\u00a0\u202f]*(?P<last>K)(?=[.．])'
+)
 _METER_INSTRUMENT_PREFIX = re.compile(
     r'\b(?:gas(?:[-‐‑]|\s+)exchange|leaf\s+area|mass(?:[-‐‑]|\s+)flow)\s+$', re.I,
 )
 
 
-# 这里只匹配带明确图标签的子图号。裸写的 3 d 仍是三天，图号中的 3 继续走数字检查。
-_FIGURE_REFERENCE = re.compile(
-    r'(?<![A-Za-z])(?:fig(?:ure)?\.?\s*|图\s*)\d+[a-z](?:[ \t]*[-‐‑–—][ \t]*[a-z])?(?![A-Za-z\d])',
-    re.IGNORECASE,
+# 图号必须有明确图标签。分图字母直接附于数字，或用单独一对括号标出；
+# 数字后只隔空格的 9 d、9 h 仍由物理量规则处理。
+_FIGURE_REFERENCE = re.compile(r'(?<![A-Za-z])(?:(?P<english>fig(?:ures?|s)?\.?)|图)\s*(?=[A-Z]?\d)', re.I)
+_FIGURE_WRAPPED_PANEL = r'(?:\(\s*[A-Za-z]\s*\)|（\s*[A-Za-z]\s*）)'
+_FIGURE_PANEL_TOKEN = rf'(?:[A-Za-z]|{_FIGURE_WRAPPED_PANEL})'
+_FIGURE_NUMBERED = re.compile(
+    rf'(?P<number>[A-Za-z]?\d+)(?P<panel>[A-Za-z]|\s*{_FIGURE_WRAPPED_PANEL})?(?![A-Za-z\d_]|\.\d)',
 )
+_FIGURE_RANGE = re.compile(r'\s*[-‐‑–—至]\s*')
+_FIGURE_LETTER = re.compile(rf'{_FIGURE_PANEL_TOKEN}(?![A-Za-z\d_])')
+_FIGURE_LIST_LETTER = re.compile(rf'{_FIGURE_PANEL_TOKEN}(?=\s*(?:[,，、.;；。)）\]】]|$|[\u3400-\u9fff]))')
+_FIGURE_JOIN = re.compile(r'\s*(?:[,，、](?:\s*(?:and\b|or\b|[&和及与或]))?|\b(?:and|or)\b|[&和及与或])\s*', re.I)
+_FIGURE_PARENTHESES = str.maketrans('', '', '()（）')
 _EVENT_COMPOUND = re.compile(r'[-‐‑\u00ad][ \t\r\n]*[A-Za-z]')
 _EVENT_SUMMER = 'event-occurring summer'
 _EN_STATISTICAL_DENOMINATOR = re.compile(
@@ -73,6 +85,52 @@ _ZH_STATISTICAL_PREFIX = re.compile(
 )
 _ZH_EVENT_COUNT_PREFIX = re.compile(r'每(?:次|起|个)事件[ \t]*(?:平均(?:为)?|为)?[ \t]*$')
 _ZH_EVENT_COUNT_SUFFIX = re.compile(r'[ \t]*[/／][ \t]*每(?:次|起|个)事件')
+
+
+def _figure_item(text: str, start: int, previous: str = '', *, range_end: bool = False) -> tuple[str, str, int] | None:
+    if item := _FIGURE_NUMBERED.match(text, start):
+        panel = (item['panel'] or '').translate(_FIGURE_PARENTHESES).strip().lower()
+        return item['number'].lower(), panel, item.end()
+    letter_pattern = _FIGURE_LETTER if range_end else _FIGURE_LIST_LETTER
+    if previous and (letter := letter_pattern.match(text, start)):
+        return previous, letter[0].translate(_FIGURE_PARENTHESES).strip().lower(), letter.end()
+    return None
+
+
+def figure_references(text: str) -> Iterator[tuple[list[str], tuple[int, int]]]:
+    """返回明确编号分图、缩写范围对应的标签及量值识别要排除的原文坐标。"""
+    consumed = 0
+    for prefix in _FIGURE_REFERENCE.finditer(text):
+        if prefix.start() < consumed:
+            continue
+        start = prefix.end()
+        item = _figure_item(text, start)
+        # 只有复数 Fig(s)/Figure(s) 或中文图标签可隐式带出并列编号。
+        english = prefix['english']
+        allow_list = not english or english.lower().rstrip('.').endswith('s')
+        while item:
+            number, panel, end = item
+            if panel:
+                labels = [number + panel]
+                if join := _FIGURE_RANGE.match(text, end):
+                    repeated_prefix = _FIGURE_REFERENCE.match(text, join.end())
+                    endpoint = _figure_item(text, repeated_prefix.end() if repeated_prefix else join.end(),
+                                            number, range_end=True)
+                    if endpoint and endpoint[1]:
+                        last_number, last_panel, end = endpoint
+                        if last_number == number and panel <= last_panel:
+                            labels = [number + chr(letter) for letter in range(ord(panel), ord(last_panel) + 1)]
+                        else:
+                            labels.append(last_number + last_panel)
+                        number = last_number
+                yield labels, (start, end)
+            consumed = end
+            join = _FIGURE_JOIN.match(text, end) if allow_list else None
+            if join is None:
+                break
+            start = join.end()
+            # 只有前一项带分图字母时，逗号后的单字母才可继承图号。
+            item = _figure_item(text, start, number if panel else '')
 
 
 def _unit_at(text: str, start: int):
@@ -155,7 +213,7 @@ def find_quantities(
     """识别物理量；翻译校验可一并解析统计分母，保版字形范围仅使用物理量。"""
     if statistics:
         # 采用语义校验边界的范围与旧版面计划无关，旧计划复验仍使用原字形范围。
-        excluded = (*excluded, *(match.span() for match in _FIGURE_REFERENCE.finditer(text)))
+        excluded = (*excluded, *(span for _labels, span in figure_references(text)))
     result = []
     occupied_end = -1
     for match in _VALUES.finditer(text):
@@ -234,15 +292,27 @@ def find_quantities(
     return result
 
 
-def standalone_units(text: str) -> list[tuple[int, int, str]]:
+def dotted_kelvin_initials(text: str) -> set[int]:
+    """定位 U.K.、D. K. 末位的缩写 K。上一初字可作 SI 单位时继续保护。"""
+    # W. K. 可来自“1 W.”后另起的温标陈述。已有单位身份的单字母
+    # 无法单凭句点区分，继续使用原门禁。数值配对解析始终先于裸单位。
+    return {match.start('last') for match in _DOTTED_KELVIN_INITIAL.finditer(text)
+            if match['first'] not in _ALIASES}
+
+
+def standalone_units(text: str, *, exclude_dotted_initials: bool = False) -> list[tuple[int, int, str]]:
     """识别剩余单位标记；不把day等普通单词或单字母s/d/W当作裸单位。
 
     有乘除/幂的明确单位表达式可独立出现；中文别名与既有裸单位使用同一身份。
     数值所在范围应由调用方先遮去，避免同时使用独立计数与配对校验。
+    翻译语义校验可排除明确的点分缩写。旧版面计划继续使用原字形范围。
     """
+    excluded = dotted_kelvin_initials(text) if exclude_dotted_initials else ()
     result = []
     end_seen = -1
     for match in _ATOM.finditer(text):
+        if match.start() in excluded:
+            continue
         if match.start() < end_seen or (match.start() and _NON_CJK_LETTER.match(text[match.start() - 1])):
             continue
         parsed = _unit_expression(text, match.start())

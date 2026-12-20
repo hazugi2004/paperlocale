@@ -10,11 +10,11 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.misc.psCharStrings import T1CharString
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 
-from paperlocale.font_geometry import _source_anchor_glyphs
+from paperlocale.font_geometry import _source_anchor_glyphs, _type1_outlines
 from paperlocale.paragraph_layout import bind_inline_glyphs, write_inline, verify_inline
 
 
-def program(kind, matrix):
+def program(kind, matrix, *, subrs=True, call_missing_subr=False):
     """P 使用独有方框轮廓；PFA 故意让字典次序与原生 GID 次序相反。"""
     if kind == 'pfa':
         font = t1Lib.T1Font.__new__(t1Lib.T1Font)
@@ -30,7 +30,21 @@ def program(kind, matrix):
                               'closepath', 'endchar']),
                          '.notdef': T1CharString(program=[0, 500, 'hsbw', 'endchar'])}}
         font.font['Encoding'][80] = 'P'
-        return font.createData()
+        if call_missing_subr:
+            font.font['CharStrings']['P'] = T1CharString(
+                program=[0, 500, 'hsbw', 0, 'callsubr', 'endchar'])
+        data = font.createData()
+        if not subrs:
+            # FontTools 写出空 Subrs 时会一起关闭 Private；仅删除合成
+            # 字体的空数组声明，保留关闭字典的独立 put 操作。
+            (_, head), (_, content), (_, tail) = t1Lib.findEncryptedChunks(data)
+            decoded, _ = t1Lib.eexec.decrypt(content, 55665)
+            declaration = b'/Subrs 0 array\ndef\n'
+            if decoded.count(declaration) != 1:
+                raise AssertionError('Expected one empty Subrs array in the fixture')
+            section, _ = t1Lib.eexec.encrypt(decoded.replace(declaration, b''), 55665)
+            data = head + section + tail
+        return data
     builder = FontBuilder(1000, isTTF=False)
     builder.setupGlyphOrder(['.notdef', 'P'])
     builder.setupCharacterMap({80: 'P'})
@@ -49,8 +63,8 @@ def program(kind, matrix):
 
 
 class Type1GeometryTests(unittest.TestCase):
-    def replay(self, kind, matrix, *, mixed=False):
-        data = program(kind, matrix)
+    def replay(self, kind, matrix, *, mixed=False, subrs=True):
+        data = program(kind, matrix, subrs=subrs)
         with tempfile.TemporaryDirectory() as folder, fitz.open() as doc:
             page = doc.new_page()
             def obj(value, stream=None):
@@ -134,6 +148,14 @@ class Type1GeometryTests(unittest.TestCase):
 
     def test_pfa_reuses_actual_gid_and_original_font_program(self):
         self.replay('pfa', [.001, 0, 0, .001, 0, 0])
+
+    def test_pfa_without_subrs_reuses_original_font_program(self):
+        self.replay('pfa', [.001, 0, 0, .001, 0, 0], mixed=True, subrs=False)
+
+    def test_pfa_calling_missing_subrs_is_rejected(self):
+        data = program('pfa', [.001, 0, 0, .001, 0, 0], subrs=False, call_missing_subr=True)
+        with self.assertRaisesRegex(ValueError, 'missing local subroutine'):
+            _type1_outlines(data)
 
     def test_cff_uses_original_nonstandard_units(self):
         self.replay('cff', [1/2048, 0, 0, 1/2048, 0, 0])

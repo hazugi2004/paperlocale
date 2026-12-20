@@ -15,6 +15,7 @@ RULES = {
     'restored_content unexpected placeholder': ('content.anchor', '多余占位符', '对照原文，将多余标记所在处恢复为正常译文，并保留原文已有的固定标记。'),
     'restored_content': ('content.anchor', '锚点及还原后的句子结构', '核对锚点顺序和还原后的括号；编辑失败译文时不要重复添加锚点已经包含的括号。'),
     'figure_panel': ('content.figure_panel', '分图编号', '在相应科学对象的图注中恢复缺失的分图字母，逐组保留原文中的编号。'),
+    'caption_label': ('content.caption_label', '图表题标签', '只翻译标题标签一次，保留图表的类型、修饰和编号。'),
     'number': ('content.number', '数字保留', '逐项对照缺失数字和原句；核对年代、阈值、精度及正负号后修改译文。'),
     'quantity_review': ('content.quantity_review', '统计分母待核对', '比较原句影响统计范围的限定语，逐项核对这一处分母与对应数值。'),
     'quantity': ('content.quantity', '数值与单位配对', '保持数值与对应单位相邻且含义一致；单位不能串到另一处数字上，也不能自行换算。'),
@@ -26,6 +27,7 @@ RULES = {
     'doi': ('content.identifier', 'DOI 保留', '逐字保留原文 DOI。'),
     '领域术语缺失': ('content.terminology', '领域术语', '按提示使用当前领域包指定的术语，保留原文科学含义。'),
     '长正文片段缺少中文译文': ('content.language', '缺少中文正文', '输入完整中文译文；若实际为无需翻译的作者或出版信息，核对 PDF 后明确保留原文。'),
+    '编号小节标题缺少中文译文': ('content.language', '缺少中文标题', '翻译小节标题中的普通词，保留编号和真实科学缩写。'),
     '译文为空': ('content.empty', '空译文', '填写完整译文并保留全部固定标记。'),
 }
 

@@ -14,25 +14,40 @@ class MacOSOptionsTest(unittest.TestCase):
             main = Path(directory) / "main.swift"
             main.write_text('''
 import Foundation
-for provider in ["codex-local", "openai-api", "openai-compatible", "qwen-mt"] {
+for provider in ["codex-local", "antigravity-local", "openai-api", "gemini-api", "openai-compatible", "qwen-mt"] {
     for qa in [true, false] {
         let options = TranslationOptions(pdf: "/源 文.pdf", runDirectory: "/断点",
             provider: provider, model: "test-model", effort: "medium",
             baseURL: "https://example.com/v1", outputPDF: "/译文 目录/结果.pdf", runQA: qa)
         let args = options.arguments
-        precondition(args.contains("--reasoning-effort") == (provider == "codex-local"))
+        let localLogin = TranslationOptions.usesLocalLogin(provider)
+        precondition(args.contains("--reasoning-effort") == (localLogin || provider == "gemini-api"))
+        precondition(!args.contains("--api-key-file"))
         precondition(args.contains("--base-url") == (provider == "openai-compatible" || provider == "qwen-mt"))
         if let key = args.firstIndex(of: "--api-key-env") {
-            precondition(provider != "codex-local")
+            precondition(!localLogin)
             precondition(args[key + 1] == (provider == "openai-api" ? "OPENAI_API_KEY" : "PAPERLOCALE_API_KEY"))
-        } else { precondition(provider == "codex-local") }
+        } else { precondition(localLogin || provider == "gemini-api") }
         precondition(args.contains("--no-qa") == !qa)
         precondition(args[args.firstIndex(of: "--model")! + 1] == "test-model")
         precondition(args[args.firstIndex(of: "--output-pdf")! + 1] == "/译文 目录/结果.pdf")
         precondition(args[1] == "/源 文.pdf")
     }
 }
-let inherited = ["OPENAI_API_KEY": "official-test-key", "PAPERLOCALE_API_KEY": "compatible-test-key", "PATH": "/test"]
+
+let agy = TranslationOptions(pdf: "/源.pdf", runDirectory: "/断点", provider: "antigravity-local",
+    model: "gemini-4-hydrogen-medium", effort: "", baseURL: "", outputPDF: "", runQA: true,
+    agyBin: "/path with spaces/agy").arguments
+precondition(!agy.contains("--reasoning-effort"))
+precondition(agy[agy.firstIndex(of: "--agy-bin")! + 1] == "/path with spaces/agy")
+let gemini = TranslationOptions(pdf: "/源.pdf", runDirectory: "/断点", provider: "gemini-api",
+    model: "gemini-test", effort: "", baseURL: "", outputPDF: "", runQA: true,
+    geminiKeyFile: "/fixture path/Gemini.key").arguments
+precondition(!gemini.contains("--reasoning-effort") && !gemini.contains("--api-key-env") && !gemini.contains("--base-url"))
+precondition(gemini[gemini.firstIndex(of: "--api-key-file")! + 1] == "/fixture path/Gemini.key")
+precondition(!TranslationOptions.usesCustomEndpoint("gemini-api"))
+let inherited = ["OPENAI_API_KEY": "official-test-key", "PAPERLOCALE_API_KEY": "compatible-test-key",
+                 "GEMINI_API_KEY": "gemini-test-key", "PATH": "/test"]
 precondition(TranslationOptions.keyEnvironment(inherited, provider: "openai-api", key: "window-test-key", includeKey: true)
     == ["OPENAI_API_KEY": "window-test-key", "PATH": "/test"])
 precondition(TranslationOptions.keyEnvironment(inherited, provider: "openai-api", key: "", includeKey: true)
@@ -41,8 +56,31 @@ precondition(TranslationOptions.keyEnvironment(inherited, provider: "qwen-mt", k
     == ["PAPERLOCALE_API_KEY": "compatible-test-key", "PATH": "/test"])
 precondition(TranslationOptions.keyEnvironment(inherited, provider: "codex-local", key: "", includeKey: true)
     == ["PATH": "/test"])
+precondition(TranslationOptions.keyEnvironment(inherited, provider: "antigravity-local", key: "window-test-key", includeKey: true)
+    == ["PATH": "/test"])
 precondition(TranslationOptions.keyEnvironment(inherited, provider: "openai-api", key: "window-test-key", includeKey: false)
     == ["PATH": "/test"])
+precondition(TranslationOptions.keyEnvironment(inherited, provider: "gemini-api", key: "window-test-key", includeKey: true)
+    == ["GEMINI_API_KEY": "gemini-test-key", "PATH": "/test"])
+precondition(TranslationOptions.keyEnvironment(inherited, provider: "gemini-api", key: "", includeKey: true,
+    geminiKeyFile: "/fixture path/Gemini.key") == ["PATH": "/test"])
+precondition(TranslationOptions.keyEnvironment(inherited, provider: "gemini-api", key: "", includeKey: false)
+    == ["PATH": "/test"])
+let catalogJSON = #"{"provider":"gemini-api","default_model":"fixture","models":[{"id":"fixture","label":"Test name","reasoning_efforts":["medium","xhigh"],"default_reasoning_effort":"medium"},{"id":"no-levels","label":"No levels","reasoning_efforts":[],"default_reasoning_effort":null}]}"#
+let geminiCatalog = try GeminiModelCatalog.decode(Data(catalogJSON.utf8))
+precondition(geminiCatalog.defaultModel == "fixture")
+precondition(geminiCatalog.models.first?.reasoningEfforts == ["medium", "xhigh"])
+precondition(geminiCatalog.models.last?.reasoningEfforts.isEmpty == true)
+for malformed in [
+    catalogJSON.replacingOccurrences(of: "gemini-api", with: "openai-api"),
+    catalogJSON.replacingOccurrences(of: #""default_model":"fixture""#, with: #""default_model":"missing""#),
+    catalogJSON.replacingOccurrences(of: #""default_reasoning_effort":"medium""#, with: #""default_reasoning_effort":"low""#)
+] {
+    do {
+        _ = try GeminiModelCatalog.decode(Data(malformed.utf8))
+        preconditionFailure("invalid catalog was accepted")
+    } catch GeminiModelCatalog.CatalogError.response {}
+}
 let request = try OpenAIProjectModels.request(apiKey: "window-test-key")
 precondition(request.url?.absoluteString == "https://api.openai.com/v1/models")
 precondition(request.httpMethod == "GET" && request.httpBody == nil)

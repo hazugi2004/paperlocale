@@ -1,5 +1,6 @@
 """识别两端对齐的正文词间留白，保留 PDF 原有的字形与物理片段。"""
 import re
+import unicodedata
 from .quantities import standalone_units
 
 
@@ -134,6 +135,31 @@ def protect_subscript_labels(chars, text, normal_size, baseline):
         if end > comma + 1:
             for c in chars[comma:end]:
                 c['fixed'] = True
+
+
+def protect_greek_variable_subscripts(chars, text):
+    """保留紧接原生希腊变量的低位正体标记，例如 ψ 的 soil,i 下标。"""
+    for match in re.finditer(r'[a-z]{2,}(?:-[a-z]+)*', text):
+        start, end = match.span()
+        if start == 0:
+            continue
+        base, first = chars[start - 1:start + 1]
+        letter = unicodedata.normalize('NFKC', base['c'])
+        name = unicodedata.name(letter, '') if len(letter) == 1 else ''
+        size = base['size']
+        if (not base['fixed'] or not name.startswith('GREEK ') or ' LETTER ' not in name
+                or not .45 * size <= first['size'] <= .85 * size
+                or not .1 * size <= first['origin'][1] - base['origin'][1] <= .5 * size):
+            continue
+        # 字母与基字之间须有连续的横向字距。相邻正文恢复普通字号或
+        # 基线后即结束，避免把希腊字母后的普通词、注释或标点设为固定。
+        if any(abs(c['size'] - first['size']) > .08 * first['size']
+               or abs(c['origin'][1] - first['origin'][1]) > .05 * size
+               or not -.15 * size <= c['bbox'][0] - previous['bbox'][2] <= .15 * size
+               for previous, c in zip(chars[start - 1:end - 1], chars[start:end], strict=True)):
+            continue
+        for c in chars[start:end]:
+            c['fixed'] = True
 
 
 def protect_terminal_unit(chars):

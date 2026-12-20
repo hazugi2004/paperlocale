@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import Mapping
 
+from ..caption_labels import source_caption_label
 from ..contracts import (
     FORMULA_RE,
     calendar_event_ranges,
@@ -59,6 +60,7 @@ class TranslationContext:
     # 源版面中的占位符仍写回原对象。提供原文含义及标点，避免模型把
     # 已藏在锚点内的右括号再补一次；普通流水线默认没有此映射。
     anchor_text: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    caption_segment_ids: frozenset[str] = frozenset()
 
 
 class TranslationProvider(ABC):
@@ -101,7 +103,9 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
     payload: list[dict[str, object]] = []
     for segment in segments:
         is_reference = segment.id in context.reference_segment_ids
-        counts = protected_counts(segment.source, domain=None if is_reference else context.domain)
+        label = source_caption_label(segment.source) if segment.id in context.caption_segment_ids else None
+        counts = protected_counts(segment.source, domain=None if is_reference else context.domain,
+                                  caption=label is not None)
         item: dict[str, object] = {
             "id": segment.id,
             "kind": (
@@ -118,6 +122,8 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
                 if values
             },
         }
+        if label:
+            item['caption_label'] = label.chinese
         # 逐段传实际命中的词形。放在所属片段内，避免大词表挤占请求上下文，
         # 或将某一段的多义推荐译名误套到其他段落和书目信息中。
         if not is_reference:
@@ -216,6 +222,8 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
                           "例如锚点自带右括号时写“（见模型{vN}”，锚点自带左括号时写“{vN}，即相应测量值）”；省去的只是锚点已提供的半边。"
                           "原文跨段的括号按原样保留，输出前将各锚点代回检查配对。\n"
                           if context.anchor_text else "")
+    caption_instruction = ('   如输入含 caption_label，译文用该标签开头一次，翻译其后内容，不再抄写英文图表标签。\n'
+                           if any('caption_label' in item for item in payload) else '')
     return f"""{context.domain.prompt}
 
 硬性输出合同：
@@ -229,7 +237,8 @@ def build_prompt(segments: list[Segment], context: TranslationContext) -> str:
    如有 denominator_for_review，须保留该原文分母短语，便于复核统计口径。
    scientific_literals 中的小数点、变量及运算符必须原样保留，只允许排版空白变化。
 {panel_instruction}{date_instruction}{condition_instruction}4. 逐句完整翻译，不得用省略号、空缺或半句话代替原文；源文自身的异常标点需保留。
-   每个输入段落输出一个连续自然段，不插入段内换行、缩进或汉字之间的空格。
+   标题中因排版而全大写的普通单词也要翻译，不要在译文后加英文括注；must_preserve 中的科学标记仍须保留。
+{caption_instruction}   每个输入段落输出一个连续自然段，不插入段内换行、缩进或汉字之间的空格。
    只返回符合约定结构的 JSON，不添加解释、Markdown 或原文之外的信息。
 {anchor_instruction}{reference_instruction}
 {repair_instruction}
@@ -264,6 +273,8 @@ def _keyed_request(
         context,
         reference_segment_ids=frozenset(aliases[sid] for sid in ids
                                         if sid in context.reference_segment_ids),
+        caption_segment_ids=frozenset(aliases[sid] for sid in ids
+                                      if sid in context.caption_segment_ids),
         repair_feedback={aliases[sid]: context.repair_feedback[sid] for sid in ids
                          if sid in context.repair_feedback},
         anchor_text={aliases[sid]: context.anchor_text[sid] for sid in ids
@@ -287,8 +298,8 @@ def _keyed_request(
     return prompt, schema
 
 
-def _parse_keyed_response(text: str, segments: list[Segment]) -> list[Translation]:
-    """验证短键闭合后恢复本地哈希；不按响应顺序配对，也不做模糊 ID 修补。"""
+def _load_unique_json(text: str) -> object:
+    """拒绝重复对象键，避免 JSON 解析时静默覆盖。"""
 
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result: dict[str, object] = {}
@@ -298,8 +309,19 @@ def _parse_keyed_response(text: str, segments: list[Segment]) -> list[Translatio
             result[key] = value
         return result
 
-    # 默认 json.loads 会静默覆盖重复对象键；这里必须在解析时拒绝，避免错配。
-    payload = json.loads(text, object_pairs_hook=unique_object)
+    def reject_constant(value: str) -> object:
+        raise ValueError(f"Provider 输出包含非法 JSON 值：{value}")
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
+
+
+def _parse_keyed_response(text: str, segments: list[Segment]) -> list[Translation]:
+    return _parse_keyed_payload(_load_unique_json(text), segments)
+
+
+def _parse_keyed_payload(payload: object, segments: list[Segment]) -> list[Translation]:
+    """验证短键闭合后恢复本地哈希；不按响应顺序配对，也不做模糊 ID 修补。"""
+
     if not isinstance(payload, dict) or set(payload) != {"translations"}:
         raise ValueError("Provider 输出必须且只能包含 translations 对象")
     targets = payload["translations"]

@@ -17,7 +17,7 @@ class DomainPackTest(unittest.TestCase):
     def test_builtin_atmospheric_science_pack(self) -> None:
         pack = load_domain_pack("atmospheric-science")
         self.assertEqual(pack.pack_id, "atmospheric-science")
-        self.assertEqual(pack.version, "2.1.6")
+        self.assertGreater(len(pack.glossary), 803)
         self.assertEqual(len(pack.content_sha256), 64)
         self.assertGreaterEqual(len(pack.eval_cases), 5)
         for case in pack.eval_cases:
@@ -34,7 +34,7 @@ class DomainPackTest(unittest.TestCase):
         current = load_domain_pack("atmospheric-science", recorded_sha256="unknown")
         self.assertEqual((old.version, old.content_sha256), ("1.1.0", fingerprint))
         self.assertEqual(len(old.glossary), 18)
-        self.assertEqual(current.version, "2.1.6")
+        self.assertEqual(current, load_domain_pack("atmospheric-science"))
         source, target = "Potential evapotranspiration was estimated.", "估算了潜在蒸散量。"
         self.assertTrue(validate_translation(source, target, old))
         self.assertEqual(validate_translation(source, target, current), [])
@@ -43,6 +43,11 @@ class DomainPackTest(unittest.TestCase):
         fingerprint = "efba76821f2d63f96d94025b6b62b82293302d981dcf0c0378405f51c87b52ad"
         old = load_domain_pack("atmospheric-science", recorded_sha256=fingerprint)
         self.assertEqual((old.version, old.content_sha256, len(old.glossary)), ("2.0.0", fingerprint, 760))
+
+    def test_0819_checkpoint_recovers_the_216_pack(self) -> None:
+        fingerprint = "ef1c85255b06600f11bc69a5de0179527310b5a4b6be34e393ebd4c4882f463f"
+        old = load_domain_pack("atmospheric-science", recorded_sha256=fingerprint)
+        self.assertEqual((old.version, old.content_sha256, len(old.glossary)), ("2.1.6", fingerprint, 803))
 
     def test_newly_archived_pack_can_be_loaded_by_its_checkpoint_hash(self) -> None:
         # 新版归档由数据目录命名；模拟后来发行的真实内容哈希，验证不必为每一版维护代码列表。

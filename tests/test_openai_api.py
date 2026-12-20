@@ -23,7 +23,8 @@ from paperlocale.contracts import segment_id
 from paperlocale.domains import load_domain_pack
 from paperlocale.error_categories import classify
 from paperlocale.providers import OpenAIAPIProvider, Segment, TranslationContext
-from paperlocale.providers.openai_api import _NoRedirect, _responses_opener
+from paperlocale.providers.official_api import _NoRedirect
+from paperlocale.providers.openai_api import _responses_opener
 from paperlocale.recovery import _transient
 
 
@@ -230,7 +231,7 @@ class OpenAIAPITest(unittest.TestCase):
         self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "redirect", {}, "https://other.test"))
 
     def test_macos_uses_system_proxy_for_https_when_only_wss_is_in_environment(self):
-        module = "paperlocale.providers.openai_api"
+        module = "paperlocale.providers.official_api"
         system = {"https": "http://system-proxy.example:1234"}
         for environment, bypass, use_system in (
             ({"wss": "http://only-wss.example"}, False, True),

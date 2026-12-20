@@ -5,7 +5,6 @@ from __future__ import annotations
 import http.client
 import json
 import re
-import sys
 import urllib.error
 import urllib.request
 
@@ -17,27 +16,14 @@ from .base import (
     _keyed_request,
     _parse_keyed_response,
 )
+from .official_api import _official_api_opener
 
 _API_HOST = "api.openai.com"
 _LOW_EFFORT_REPAIR_MODELS = {"gpt-5.4", "gpt-5.4-2026-03-05"}
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # 密钥与论文文本只允许发给固定官方端点，不能随重定向传到其他站点。
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def _responses_opener():
-    # macOS 的 urllib 遇到任意环境代理就跳过系统设置。若进程仅配置了
-    # WSS 等与 HTTPS 无关的代理，继续遵守 Mac 的 HTTPS 代理与例外规则。
-    if sys.platform == "darwin":
-        environment = urllib.request.getproxies_environment()
-        if environment and environment.keys().isdisjoint({"http", "https", "all", "no"}):
-            system = urllib.request.getproxies_macosx_sysconf()
-            if system.get("https") and not urllib.request.proxy_bypass_macosx_sysconf(_API_HOST):
-                return urllib.request.build_opener(urllib.request.ProxyHandler(system), _NoRedirect())
-    return urllib.request.build_opener(_NoRedirect())
+    return _official_api_opener(_API_HOST)
 
 
 class OpenAIAPIProvider(TranslationProvider):

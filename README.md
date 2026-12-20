@@ -32,7 +32,9 @@ The project does not promise bitwise-identical typography. Chinese text naturall
 ## Implemented providers and gates
 
 - `codex-local`: local-only translation through an authenticated Codex CLI session;
+- `antigravity-local`: translation through your authenticated local Antigravity CLI;
 - `openai-api`: OpenAI Responses API with your own API key and an explicitly selected model;
+- `gemini-api`: Google Gemini Developer API with your own API key and model-specific thinking controls;
 - `openai-compatible`: BYOK access to compatible Chat Completions endpoints;
 - an auditable manual ChatGPT Web bridge that exports hash-bound prompts and imports
   strict JSON responses without browser login, scraping, or automation;
@@ -43,6 +45,14 @@ The project does not promise bitwise-identical typography. Chinese text naturall
 - page geometry, image-object, vector-drawing, blank-page, placeholder, and all-page visual checks.
 
 PaperLocale never reads or copies Codex authentication files. ChatGPT-managed Codex access is for trusted local use only and is not exposed as a public translation API.
+
+List supported Gemini API models and their thinking levels with
+`paperlocale provider-models --provider gemini-api`. Select one model and level in the
+macOS translation settings or use `--provider gemini-api --model gemini-4-hydrogen
+--reasoning-effort medium` with `paperlocale run`. Set `GEMINI_API_KEY` in the launch
+environment or pass `--api-key-file /path/to/gemini-key.txt` with a single-line key.
+PaperLocale sends the key in the HTTPS authentication header to Google's Gemini API
+and leaves it out of run metadata and diagnostics.
 
 ## Domain packs
 
@@ -107,12 +117,12 @@ Install the exact public release with:
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.19"
+python -m pip install "paperlocale[layout]==0.8.20"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
-PaperLocale 0.8.19 preserves inline scripts and equation overbars, translates data qualifiers next to author–year citations, and distinguishes instrument names from length units. Whole-paper layout uses BabelDOC 0.8.1 and PyMuPDF 1.28.2. The macOS installer keeps legacy layout in a separate environment with pdf2zh-next 2.9.0, BabelDOC 0.6.2 and PyMuPDF 1.25.2. New runs use atmospheric-science glossary 2.1.6. See the [release notes](docs/releases/v0.8.19.md) and [macOS setup instructions](macos/README.md). To install this checkout from source, use `python -m pip install ".[layout]"`.
+PaperLocale 0.8.20 adds Antigravity CLI and the Gemini Developer API, including model-specific thinking controls. Whole-paper translation preserves verified mathematical glyphs, native PDF link destinations, and table and figure geometry while fitting Chinese captions and notes. New runs use atmospheric-science glossary 2.1.30. See the [release notes](docs/releases/v0.8.20.md) and [macOS setup instructions](macos/README.md). To install this checkout from source, use `python -m pip install ".[layout]"`.
 
 ## Quick start
 

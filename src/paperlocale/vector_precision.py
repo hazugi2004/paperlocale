@@ -14,9 +14,9 @@ import struct
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, ContentStream, DictionaryObject,
-                           FloatObject, IndirectObject, NameObject)
+                           FloatObject, IndirectObject, NameObject, StreamObject)
 
-from .pdf_streams import content_parsing_budget
+from .pdf_streams import content_parsing_budget, parse_positioned_content
 
 
 def _float32(value):
@@ -42,7 +42,7 @@ def _multiply(a, b):
             _float32(dot(a[4], b[1], a[5], b[3]) + b[5]))
 
 
-def _operations(data, extra=()):
+def _operations(data, extra=(), *, include_all=False):
     """Use pypdf's parser, including strings/comments/inline images, with offsets.
 
     Its parser appends each complete operation after consuming it. Recording
@@ -65,7 +65,12 @@ def _operations(data, extra=()):
 
         def append(self, operation):
             end = stream.tell()
-            if operation[1] in retained:
+            if not self.previous_end < end <= len(data):
+                raise ValueError('Cannot bind PDF operation to its original byte range')
+            operator = operation[1]
+            if include_all or operator in retained:
+                if operator != b'INLINE IMAGE' and not data.endswith(operator, self.previous_end, end):
+                    raise ValueError('Cannot bind PDF operation to its original byte range')
                 super().append(operation)
                 starts.append(self.previous_end)
                 ends.append(end)
@@ -74,7 +79,7 @@ def _operations(data, extra=()):
     parsed = ContentStream(None, None)
     parsed._operations = Operations()
     with content_parsing_budget(data):
-        parsed._parse_content_stream(stream)
+        parse_positioned_content(parsed, stream)
     ctm = (1, 0, 0, 1, 0, 0)
     stack = []
     for (args, op), start, end in zip(parsed._operations, starts, ends):
@@ -186,8 +191,7 @@ def _same_resource(a, b, seen=None):
     return a == b
 
 
-def _form_precision_unchanged(source, target, identity):
-    """Prove this candidate needs no edits, without assigning Form identity."""
+def _form_has_only_rectangle_precision(source, target, identity):
     if any(source.get(field, identity) != target.get(field, identity)
            for field in ('/BBox', '/Matrix')):
         return False
@@ -197,12 +201,104 @@ def _form_precision_unchanged(source, target, identity):
         return False
     objects = resources.get('/XObject', {})
     objects = objects.get_object() if isinstance(objects, IndirectObject) else objects
-    if any(ref.get_object().get('/Subtype') == '/Form' for ref in objects.values()):
-        return False
-    return restore_rectangles(source.get_data(), target.get_data())[1] == 0
+    return not any(ref.get_object().get('/Subtype') == '/Form' for ref in objects.values())
 
 
-def _text_arrays(data):
+def _form_precision_unchanged(source, target, identity):
+    """Prove this candidate needs no edits, without assigning Form identity."""
+    return (_form_has_only_rectangle_precision(source, target, identity)
+            and restore_rectangles(source.get_data(), target.get_data())[1] == 0)
+
+
+def _form_properties(form):
+    resources = form.get('/Resources')
+    properties = resources.get_object().get('/Properties') if resources is not None else None
+    properties = properties.get_object() if properties is not None else None
+    return properties if isinstance(properties, DictionaryObject) else {}
+
+
+def _placed_graphic_payload(item):
+    item = item.get_object()
+    if not isinstance(item, DictionaryObject) or set(item) != {'/Metadata', '/Private'}:
+        return None
+    metadata, private = item['/Metadata'], item['/Private']
+    if (not isinstance(metadata, StreamObject) or metadata.get('/Type') != '/Metadata'
+            or metadata.get('/Subtype') != '/XML' or not isinstance(private, NameObject)):
+        return None
+    decoded = metadata.get_data()
+    return (private, decoded) if decoded else None
+
+
+def _placed_graphic_clip(form):
+    """Return exact asset provenance, native path program and clip operands."""
+    properties = _form_properties(form)
+    if not properties:
+        return None
+    path = []
+    payload = clip = None
+    closed = False
+    arity = {b'q': 0, b'Q': 0, b'cm': 6, b're': 4, b'W': 0, b'n': 0,
+             b'm': 2, b'l': 2, b'c': 6, b'h': 0, b'f': 0, b'f*': 0}
+    for args, op, _, _, ctm in _operations(form.get_data(), include_all=True):
+        if op in (b'BMC', b'BDC'):
+            if (payload is not None or op != b'BDC' or len(args) != 2
+                    or not all(isinstance(arg, NameObject) for arg in args)
+                    or args[0] != '/PlacedGraphic' or args[1] not in properties):
+                return None
+            payload = _placed_graphic_payload(properties[args[1]])
+            if payload is None:
+                return None
+        elif op == b'EMC':
+            if payload is None or closed or args:
+                return None
+            closed = True
+        elif payload is not None and not closed:
+            # MuPDF 会提前设置色彩空间或延后设置填色。比对原生裁剪和路径操作作为来源证据。
+            if ((op == b'cs' and len(args) == 1 and isinstance(args[0], NameObject))
+                    or (op == b'scn' and args and all(isinstance(arg, (int, float)) for arg in args))):
+                continue
+            if arity.get(op) != len(args) or any(not isinstance(arg, (int, float)) for arg in args):
+                return None
+            if op == b're':
+                clip = tuple(map(float, args))
+                values = _rectangle_key(args)
+            else:
+                values = tuple(map(_float32, args))
+            path.append((op, ctm, values))
+    operators = [op for op, _, _ in path]
+    if (closed and operators[:4] == [b'q', b're', b'W', b'n']
+            and operators[-1:] == [b'Q']
+            and operators.count(b're') == operators.count(b'W') == 1
+            and any(op in (b'f', b'f*') for op in operators)
+            and any(op in (b'l', b'c') for op in operators)):
+        return payload, tuple(path), clip
+    return None
+
+
+def _resolve_placed_graphic_clip(originals, target, identity):
+    target_proof = _placed_graphic_clip(target)
+    if target_proof is None:
+        return None
+    # 相同资源负载如果被多个源 Form 使用，即使路径不同也不能排除其中一个被改写。
+    matches = {ref: form for ref, form in originals.items()
+               if any(_placed_graphic_payload(item) == target_proof[0]
+                      for item in _form_properties(form).values())}
+    if len(matches) != 1:
+        return None
+    ref, source = next(iter(matches.items()))
+    source_proof = _placed_graphic_clip(source)
+    if (source_proof is None or source_proof[:2] != target_proof[:2]
+            or not _form_has_only_rectangle_precision(source, target, identity)
+            or any(other_ref != ref and not _form_precision_unchanged(form, target, identity)
+                   for other_ref, form in originals.items())):
+        return None
+    # 裁剪的匹配键相同而原始操作数不同，因此它必然需要修复。拒绝任何额外矩形改动。
+    if source_proof[2] != target_proof[2] and restore_rectangles(source.get_data(), target.get_data())[1] == 1:
+        return ref
+    return None
+
+
+def _text_arrays(data, *, native_codes=False):
     """Conservative identities for first TJ after explicit text positioning.
 
     Text matrices use MuPDF's float32 arithmetic. Unsupported showing operators
@@ -225,7 +321,7 @@ def _text_arrays(data):
             # infer resource identity until an explicit Tf establishes it again.
             state['font'] = None
         elif op == b'BT':
-            matrix, ready = identity, True
+            matrix, ready = identity, not native_codes
         elif op == b'ET':
             ready = False
         elif op == b'Tf':
@@ -242,8 +338,6 @@ def _text_arrays(data):
             ready = True
         elif op == b'TJ':
             values = args[0]
-            # Only simple ASCII arrays; complex encodings and native replays are
-            # intentionally outside this precision repair.
             strings = [v.original_bytes for v in values if hasattr(v, 'original_bytes')]
             numeric = [v for v in values if isinstance(v, (int, float))]
             reset_after = True
@@ -253,12 +347,16 @@ def _text_arrays(data):
                 if following in (b'TJ', b'Tj', b"'", b'"'):
                     reset_after = False
                     break
-            if ready and reset_after and len(strings) + len(numeric) == len(values) and strings and all(
-                    all(32 <= c < 127 for c in value) for value in strings):
+            # 普通成品精度恢复仍只处理 ASCII。擦除后位置修复以原始字节证明身份，
+            # 且调用方另行限制为同资源的单字节字体，避免把编码字节当作 Unicode。
+            allowed = (values and hasattr(values[0], 'original_bytes') and values[0].original_bytes
+                       if native_codes else all(all(32 <= c < 127 for c in value) for value in strings))
+            if ready and reset_after and len(strings) + len(numeric) == len(values) and strings and allowed:
                 structure = tuple(('text', v.original_bytes) if hasattr(v, 'original_bytes')
                                   else ('number',) for v in values)
                 settings = tuple(state[k] for k in ('size', 'Tc', 'Tw', 'Tz', 'Ts', 'Tr'))
-                yield (ctm, matrix, settings, structure), state['font'], b''.join(strings).decode('ascii'), tuple(map(float, numeric)), start, end
+                codes = b''.join(strings)
+                yield (ctm, matrix, settings, structure), state['font'], codes if native_codes else codes.decode('ascii'), tuple(map(float, numeric)), start, end
             ready = False
         elif op in (b"'", b'"'):
             if op == b'"':
@@ -363,6 +461,411 @@ def _restore_protected_text(source, target, source_fonts, target_fonts, proven):
     return b''.join(chunks), len(replacements)
 
 
+def _float32_step(value):
+    return math.ldexp(1., math.frexp(max(abs(value), 1.))[1] - 24)
+
+
+def _indexed_glyphs(page):
+    glyphs = []
+    origins = defaultdict(list)
+    for span in page.get_texttrace():
+        style = tuple(span[k] for k in ('font', 'size', 'dir', 'wmode', 'color', 'opacity', 'type'))
+        for char in span['chars']:
+            origins[char[2]].append(len(glyphs))
+            glyphs.append((char, style))
+    return glyphs, origins
+
+
+def _line_run(trace, origin, length, font):
+    glyphs, origins = trace
+    indices = origins.get(origin, ())
+    if len(indices) != 1:
+        return None
+    run = glyphs[indices[0]:indices[0] + length]
+    if len(run) != length:
+        return None
+    style = run[0][1]
+    if (style[0] != font or style[2:4] != ((1., 0.), 0) or style[-1] != 0
+            or any(char[1] < 0 or char[2][1] != origin[1] or current != style for char, current in run)):
+        return None
+    return run
+
+
+def _pdf_matrix(matrix):
+    operands = ' '.join(format(Decimal(format(coordinate, '.9g')), 'f') for coordinate in matrix)
+    return f'\n{operands} Tm\n'.encode('ascii')
+
+
+def _position_repairs(source_page, target_page, source_fonts, target_fonts, tables, excluded, pixels):
+    import pymupdf as fitz
+    from .safe_text import region_pixels
+
+    def font_name(font):
+        return str(font.get('/BaseFont', '')).lstrip('/').split('+')[-1]
+
+    def origin(matrix, ctm):
+        x, y = _multiply(matrix, ctm)[4:]
+        return tuple(fitz.Point(x, y) * source_page.transformation_matrix)
+
+    def lines(data, fonts):
+        for (ctm, matrix, settings, structure), name, codes, spacing, start, end in _text_arrays(
+                data, native_codes=True):
+            font = fonts.get(name)
+            if font is None:
+                continue
+            font = font.get_object()
+            if font.get('/Subtype') == '/Type1' and settings[4:] == (0., 0.):
+                yield ((ctm, matrix[:4], settings, structure, font_name(font)),
+                       matrix, spacing, font, len(codes), start, end)
+
+    source_data, target_data = source_page.read_contents(), target_page.read_contents()
+    originals = defaultdict(list)
+    for key, matrix, spacing, font, count, start, end in lines(source_data, source_fonts):
+        originals[key].append((matrix, spacing, font, start, end))
+    source_trace, target_trace = _indexed_glyphs(source_page), _indexed_glyphs(target_page)
+    for key, matrix, spacing, font, count, start, end in lines(target_data, target_fonts):
+        ctm, _, _, _, name = key
+        target_origin = origin(matrix, ctm)
+        if not any(rect.contains(fitz.Point(target_origin)) for rect in tables):
+            continue
+        matches = []
+        for ref, ref_spacing, ref_font, ref_start, ref_end in originals.get(key, ()):
+            ref_origin = origin(ref, ctm)
+            delta = target_origin[0] - ref_origin[0]
+            # 只处理实测的横向单精度累积误差，保护像素核验仍是逐像素相等。
+            if (ref_origin[1] == target_origin[1]
+                    and abs(delta) <= min(.001, 4 * _float32_step(ref_origin[0]))
+                    and all(abs(_float32(a) - _float32(b)) <= 2 * _float32_step(a)
+                            for a, b in zip(ref_spacing, spacing))
+                    and _same_resource(ref_font, font)):
+                matches.append((ref, ref_origin, delta, ref_spacing, ref_start, ref_end))
+        if len(matches) != 1:
+            continue
+        ref, ref_origin, delta, ref_spacing, ref_start, ref_end = matches[0]
+        # MuPDF 清除也可能把一个 TJ 数值重写到相邻浮点值，首字坐标
+        # 此时不变。只采用同一原生编码数组及同一字间距精度范围的变动。
+        if not delta and ref_spacing == spacing:
+            continue
+        original = _line_run(source_trace, ref_origin, count, name)
+        erased = _line_run(target_trace, target_origin, count, name)
+        adjustment_steps = 2 if spacing != ref_spacing else 1
+        if original is None or erased is None or any(
+                a[:2] != b[:2] or sa != sb or a[2][1] != b[2][1]
+                or abs(b[2][0] - a[2][0] - delta) > adjustment_steps * _float32_step(a[2][0])
+                for (a, sa), (b, sb) in zip(original, erased)):
+            continue
+        bounds = fitz.Rect(original[0][0][3])
+        for char, _ in original + erased:
+            bounds |= fitz.Rect(char[3])
+        bounds = fitz.Rect(bounds.x0 - .5, bounds.y0 - .5, bounds.x1 + .5, bounds.y1 + .5)
+        if (any(rect.contains(bounds) for rect in tables)
+                and not any(rect.intersects(bounds) for rect in excluded)
+                and region_pixels(pixels[0], bounds) != region_pixels(pixels[1], bounds)):
+            array = (b'\n' + source_data[ref_start:ref_end] + b'\n' if spacing != ref_spacing
+                     else target_data[start:end])
+            # 保留后续相对 TD/T* 的原行矩阵，只修复这一段已绑定的字形。
+            replacement = _pdf_matrix(ref) + array + _pdf_matrix(matrix) if delta else array
+            yield start, end, replacement, bounds, original, ref_origin, name
+
+
+
+def _zero_leading_pairs(data):
+    """Match one explicitly positioned glyph followed by one native show."""
+    identity = (1, 0, 0, 1, 0, 0)
+    matrix = identity
+    font = None
+    state = {'Tf': 0., 'Tc': 0., 'Tw': 0., 'Tz': 100., 'Ts': 0., 'Tr': 0., 'TL': 0.}
+    marks, stack = [], []
+    in_text = positioned = reset = False
+    previous = pair = None
+    positions = {b'Tm', b'Td', b'TD', b'T*', b'BT', b'ET'}
+
+    def settings():
+        return tuple(state[k] for k in ('Tf', 'Tc', 'Tw', 'Tz', 'Ts', 'Tr'))
+
+    for args, op, start, _, ctm in _operations(data, include_all=True):
+        if op in positions:
+            if pair:
+                yield pair
+            pair = None
+            if op == b'T*' and previous and not reset and not args and state['TL'] == 0:
+                reset = True
+                continue
+            previous, reset, positioned = None, False, in_text
+            if op == b'BT':
+                matrix, in_text = identity, True
+            elif op == b'ET':
+                in_text = positioned = False
+            elif op == b'Tm':
+                matrix = tuple(map(_float32, args))
+            else:
+                tx, ty = (0, -state['TL']) if op == b'T*' else map(_float32, args)
+                if op == b'TD':
+                    state['TL'] = -ty
+                matrix = _multiply((1, 0, 0, 1, tx, ty), matrix)
+        elif op in (b'Tj', b'TJ'):
+            operands = args if op == b'Tj' else args[0]
+            values = tuple(v.original_bytes if hasattr(v, 'original_bytes') else _float32(v)
+                           for v in operands)
+            if (previous and values and isinstance(values[0], bytes) and values[0]
+                    and previous[0] == font and previous[1] == ctm
+                    and previous[2][-2:] == settings()[-2:] == (0., 0.)
+                    and None not in marks and None not in previous[3]):
+                pair = (reset, font, ctm, matrix, previous[2:], settings(), tuple(marks), values, start)
+            else:
+                pair = None
+            previous = None
+            if (positioned and in_text and font and op == b'Tj' and len(values) == 1
+                    and isinstance(values[0], bytes) and len(values[0]) in (1, 2)):
+                previous = (font, ctm, settings(), tuple(marks), values[0])
+            positioned = reset = False
+        elif op in (b'Tc', b'Tw'):
+            state[op.decode()] = _float32(args[0])
+        elif op in (b'BDC', b'BMC', b'EMC'):
+            if op == b'EMC':
+                if marks:
+                    marks.pop()
+                else:
+                    previous = None
+            else:
+                # 行内 ActualText 空白仍保留其标记语义。命名属性和其他标记
+                # 资源需要额外绑定，不能借用此处的源字节身份证据。
+                inline = (op == b'BDC' and len(args) == 2 and args[0] == '/Span'
+                          and isinstance(args[1], DictionaryObject) and set(args[1]) == {'/ActualText'})
+                if previous:
+                    previous = None
+                marks.append(getattr(args[1]['/ActualText'], 'original_bytes', None) if inline else None)
+        else:
+            previous = None
+            if op == b'q':
+                stack.append((font, state.copy()))
+            elif op == b'Q':
+                font, state = stack.pop()
+            elif op == b'gs':
+                font = None
+            elif op == b'Tf':
+                font, state['Tf'] = args[0], _float32(args[1])
+            elif op in (b'Tz', b'Ts', b'Tr', b'TL'):
+                state[op.decode()] = _float32(args[0])
+            elif op in (b"'", b'"'):
+                positioned = False
+                if op == b'"':
+                    state['Tw'], state['Tc'] = map(_float32, args[:2])
+                matrix = _multiply((1, 0, 0, 1, 0, -state['TL']), matrix)
+            else:
+                # 不把位置跨越未知绘制或状态指令。先前已完成的候选仍须
+                # 等到下一次显式定位，才知道没有依赖旧游标的后续文字。
+                positioned = False
+                pair = None
+
+
+def _reset_glyph_runs(trace, origin, count, name, *, reset):
+    """Bind the preceding glyph and its next show, including ligature aliases."""
+    glyphs, origins = trace
+    for index in origins.get(origin, ()):
+        if index + 1 >= len(glyphs):
+            continue
+        first, style = glyphs[index]
+        following = glyphs[index + 1][0]
+        if (style[0] != name or style[2:4] != ((1., 0.), 0) or style[-1] != 0 or first[1] < 0
+                or following[2][1] != origin[1] or following[1] < 0
+                or (following[2][0] != origin[0] if reset else following[2][0] <= origin[0])):
+            continue
+        end = index + 1
+        remaining = count
+        while end < len(glyphs):
+            char, current = glyphs[end]
+            if current != style or char[2][1] != origin[1]:
+                break
+            if char[1] >= 0:
+                if remaining == 0:
+                    break
+                remaining -= 1
+            elif (end == index + 1 or glyphs[end - 1][0][2] != char[2]
+                  or char[3][0] != char[3][2]):
+                break
+            end += 1
+        if remaining == 0:
+            yield index, glyphs[index:end]
+
+
+def _repair_zero_leading_positions(a, b, protected, excluded):
+    """Repair a proven lost T* without introducing source text into the target."""
+    import pymupdf as fitz
+    from PIL import ImageChops, ImageDraw
+    from .safe_text import page_pixels, region_pixels
+    from .source_watermarks import set_page_stream
+
+    source_data, target_data = a.read_contents(), b.read_contents()
+    if not protected or b'T*' not in source_data:
+        return False
+    originals = [pair for pair in _zero_leading_pairs(source_data) if pair[0]]
+    if (not originals or a.rect != b.rect or a.rotation != b.rotation
+            or a.transformation_matrix != b.transformation_matrix):
+        return False
+    candidates = [pair for pair in _zero_leading_pairs(target_data) if not pair[0]]
+    if not candidates:
+        return False
+
+    def fonts(page):
+        reader = PdfReader(BytesIO(page.parent.tobytes(garbage=0)))
+        return reader.pages[page.number].get('/Resources', DictionaryObject()).get_object().get(
+            '/Font', DictionaryObject()).get_object()
+
+    old_fonts, new_fonts = fonts(a), fonts(b)
+    before, after = _indexed_glyphs(a), _indexed_glyphs(b)
+    original_pixels, erased_pixels = page_pixels(a), page_pixels(b)
+    repairs = {}
+    for _, font, ctm, matrix, previous, settings, marks, values, _ in originals:
+        if font not in old_fonts:
+            continue
+        old_font = old_fonts[font]
+        subtype = old_font.get('/Subtype')
+        width = 2 if subtype == '/Type0' and old_font.get('/Encoding') == '/Identity-H' else 1
+        lengths = [len(value) for value in values if isinstance(value, bytes)]
+        if (subtype not in {'/Type0', '/Type1'} or len(previous[-1]) != width
+                or (subtype == '/Type0' and width != 2) or any(n % width for n in lengths)):
+            continue
+        glyph_count = sum(lengths) // width
+        name = str(old_font.get('/BaseFont', '')).lstrip('/').split('+')[-1]
+        origin = tuple(fitz.Point(*_multiply(matrix, ctm)[4:]) * a.transformation_matrix)
+        source_runs = list(_reset_glyph_runs(before, origin, glyph_count, name, reset=True))
+        if len(source_runs) != 1:
+            continue
+        _, source_run = source_runs[0]
+        matches = []
+        for _, target_font, transform, line, prior, options, scopes, operands, start in candidates:
+            if ((transform, line, prior, options, scopes, operands)
+                    != (ctm, matrix, previous, settings, marks, values) or target_font not in new_fonts
+                    or not _same_resource(old_font, new_fonts[target_font])):
+                continue
+            matches.extend((start, index, run)
+                           for index, run in _reset_glyph_runs(after, origin, glyph_count, name, reset=False))
+        if len(matches) != 1:
+            continue
+        start, index, target_run = matches[0]
+        delta = target_run[1][0][2][0] - origin[0]
+        if (len(source_run) != len(target_run) or source_run[0] != target_run[0]
+                or any(old[:2] != new[:2] or s != t
+                       or abs(new[2][0] - old[2][0] - delta) > 4 * _float32_step(old[2][0])
+                       for (old, s), (new, t) in zip(source_run[1:], target_run[1:]))):
+            continue
+        bounds = fitz.Rect(source_run[0][0][3])
+        for char, _ in source_run + target_run:
+            bounds |= fitz.Rect(char[3])
+        bounds = fitz.Rect(bounds.x0 - .5, bounds.y0 - .5, bounds.x1 + .5, bounds.y1 + .5)
+        if (any(rect.contains(bounds) for rect in protected)
+                and not any(rect.intersects(bounds) for rect in excluded)
+                and region_pixels(original_pixels, bounds) != region_pixels(erased_pixels, bounds)):
+            if start in repairs:
+                return False
+            repairs[start] = (index, source_run, bounds)
+    if not repairs:
+        return False
+
+    # 0 0 Td 将文字矩阵恢复至当前行矩阵，且不会改动清除后的 TL。
+    # 只插入操作符，不复制任何原文字节或改变目标 TJ 的合法字距。
+    data, previous_stream = target_data, b.parent.xref_get_key(b.xref, 'Contents')[1]
+    for start in sorted(repairs, reverse=True):
+        data = data[:start] + b'\n0 0 Td\n' + data[start:]
+    set_page_stream(b, data)
+    accepted = False
+    try:
+        expected_glyphs = after[0].copy()
+        rendered = page_pixels(b)
+        diff = ImageChops.difference(erased_pixels, rendered)
+        for index, run, bounds in repairs.values():
+            expected_glyphs[index:index + len(run)] = run
+            x0, y0, x1, y1 = bounds * 2
+            ImageDraw.Draw(diff).rectangle((math.floor(x0), math.floor(y0), math.ceil(x1), math.ceil(y1)),
+                                           fill=(0, 0, 0))
+        accepted = (not diff.getbbox() and _indexed_glyphs(b)[0] == expected_glyphs
+                    and all(region_pixels(original_pixels, bounds) == region_pixels(rendered, bounds)
+                            for _, _, bounds in repairs.values()))
+    finally:
+        if not accepted:
+            b.parent.xref_set_key(b.xref, 'Contents', previous_stream)
+    return accepted
+
+
+def restore_redaction_text_positions(source, target, editable, protected, erase_regions, *,
+                                     watermarks=(), captions=(), before_verify_page=None):
+    """Recover proven native text positions just after erasure."""
+    import pymupdf as fitz
+
+    if before_verify_page is not None:
+        number = before_verify_page
+        regions = [fitz.Rect(p['rect']) for p in protected if p['page'] == number
+                   and p.get('kind') in {'formula', 'header-footer'}]
+        excluded = [fitz.Rect(p[key]) for p in (*editable, *erase_regions) if p['page'] == number
+                    for key in ('rect', 'writing_rect') if key in p]
+        if (number not in watermarks and erase_regions and regions
+                and _repair_zero_leading_positions(source[number - 1], target[number - 1], regions, excluded)):
+            return [number]
+        return []
+
+    from PIL import ImageChops, ImageDraw
+    from .safe_text import page_pixels, region_pixels, verify_adjacent_text_erasure
+    from .source_watermarks import set_page_stream
+
+    erased_pages = {region['page'] for region in erase_regions} - set(watermarks)
+    tables = defaultdict(list)
+    for region in protected:
+        if region['page'] in erased_pages and region.get('kind') == 'table':
+            tables[region['page']].append(region)
+    repaired = []
+    readers = None
+    for number, regions in tables.items():
+        a, b = source[number - 1], target[number - 1]
+        if a.rect != b.rect or a.transformation_matrix != b.transformation_matrix or a.rotation != b.rotation:
+            continue
+        pixels = page_pixels(a), page_pixels(b)
+        changed = {
+            tuple(r['rect']): r for r in regions
+            if region_pixels(pixels[0], r['rect']) != region_pixels(pixels[1], r['rect'])
+        }
+        if not changed:
+            continue
+        if readers is None:
+            readers = (PdfReader(BytesIO(source.tobytes(garbage=0))),
+                       PdfReader(BytesIO(target.tobytes(garbage=0))))
+        fonts = [reader.pages[number - 1].get('/Resources', DictionaryObject()).get_object()
+                 .get('/Font', DictionaryObject()).get_object() for reader in readers]
+        excluded = [fitz.Rect(p[key]) for p in (*editable, *erase_regions) if p['page'] == number
+                    for key in ('rect', 'writing_rect') if key in p]
+        repairs = list(_position_repairs(a, b, *fonts, list(map(fitz.Rect, changed)), excluded, pixels))
+        if not repairs:
+            continue
+        previous_text = b.get_text()
+        previous_stream = target.xref_get_key(b.xref, 'Contents')[1]
+        data = b.read_contents()
+        for start, end, replacement, *_ in reversed(repairs):
+            data = data[:start] + replacement + data[end:]
+        set_page_stream(b, data)
+        accepted = False
+        try:
+            rendered = page_pixels(b)
+            diff = ImageChops.difference(pixels[1], rendered)
+            for _, _, _, bounds, *_ in repairs:
+                x0, y0, x1, y1 = bounds * 2
+                ImageDraw.Draw(diff).rectangle((math.floor(x0), math.floor(y0), math.ceil(x1), math.ceil(y1)),
+                                               fill=(0, 0, 0))
+            trace = _indexed_glyphs(b)
+            accepted = (not diff.getbbox() and b.get_text() == previous_text
+                        and all(_line_run(trace, origin, len(original), font) == original
+                                for _, _, _, _, original, origin, font in repairs)
+                        and all(region_pixels(pixels[0], r) == region_pixels(rendered, r)
+                                or (captions and verify_adjacent_text_erasure(
+                                    None, a, b, b, region, editable, captions=captions))
+                                for r, region in changed.items()))
+        finally:
+            if not accepted:
+                target.xref_set_key(b.xref, 'Contents', previous_stream)
+        if accepted:
+            repaired.append(number)
+    return repaired
+
+
 def restore_vector_precision(source, candidate, *, protected_regions=()):
     """Restore precise source geometry before losslessly writing the candidate.
 
@@ -375,7 +878,7 @@ def restore_vector_precision(source, candidate, *, protected_regions=()):
     if len(original.pages) != len(written.pages):
         raise ValueError('Page count changed before precision preservation')
     evidence = {'rectangles_restored': 0, 'shading_resource_sets_restored': 0,
-                'form_geometry_restored': 0, 'ambiguous_forms_unchanged': 0,
+                'form_geometry_restored': 0, 'ambiguous_forms_unchanged': 0, 'form_clip_identities_proven': 0,
                 'page_geometry_restored': 0, 'protected_text_arrays_restored': 0}
     visited_forms = {}
     precise_seen = set()
@@ -414,19 +917,24 @@ def restore_vector_precision(source, candidate, *, protected_regions=()):
                      and _same_resource(a_forms[n].get('/Matrix', identity), y.get('/Matrix', identity))}
             if not names:
                 continue  # A new native replay/translation Form has no source counterpart.
-            refs = {a_forms.raw_get(n).idnum for n in names}
-            if len(refs) != 1:
+            originals = {a_forms.raw_get(n).idnum: a_forms[n] for n in names}
+            if len(originals) == 1:
+                source_ref = next(iter(originals))
+            else:
                 # Empty Forms and page rules can share CTM/BBox/Matrix. No
                 # identity is needed if every candidate proves there is nothing
                 # this pass would change. Any possible edit still needs identity.
-                if all(_form_precision_unchanged(a_forms[n], y, identity) for n in names):
+                if all(_form_precision_unchanged(form, y, identity) for form in originals.values()):
                     evidence['ambiguous_forms_unchanged'] += 1
                     continue
-                raise ValueError('Ambiguous original Form calls; precision preservation stopped')
-            x = a_forms[next(iter(names))].get_object()
+                source_ref = _resolve_placed_graphic_clip(originals, y, identity)
+                if source_ref is None:
+                    raise ValueError('Ambiguous original Form calls; precision preservation stopped')
+                evidence['form_clip_identities_proven'] += 1
+            x = originals[source_ref]
             if x.get('/Subtype') != '/Form':
                 raise ValueError('Original Form resource identity changed')
-            pair = (next(iter(refs)), ref.idnum)
+            pair = (source_ref, ref.idnum)
             if pair[1] in visited_forms:
                 if visited_forms[pair[1]] != pair[0]:
                     raise ValueError('Ambiguous source Form identity')

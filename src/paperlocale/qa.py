@@ -19,6 +19,7 @@ from pypdf import PdfReader
 from .contracts import unexpected_placeholder_aliases
 from .font_geometry import open_pdf_without_review_annotations, remove_review_annotations
 from .pdf_streams import content_parsing_budget, selected_content_operations
+from .process_environment import local_helper_environment
 
 PLACEHOLDER_RE = re.compile(r"\{v\d+\}|<style\s+id=|</style>", re.IGNORECASE)
 VECTOR_PAINT_OPERATORS = {
@@ -378,6 +379,7 @@ def _render(
         encoding="utf-8",
         capture_output=True,
         check=False,
+        env=local_helper_environment(),
     )
     if completed.returncode != 0:
         raise RuntimeError(

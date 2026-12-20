@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from .caption_labels import project_cached_caption
 from .contracts import read_jsonl, validate_translation, write_jsonl_atomic
 from .domains import load_domain_pack
 from .pipeline import restored_content_errors
@@ -17,7 +18,8 @@ class CacheImportError(ValueError):
     category = 'cache'
 
 
-def import_cache(old_root: Path, root: Path, plan: dict, units: list, domain) -> None:
+def import_cache(old_root: Path, root: Path, plan: dict, units: list, domain, *,
+                 caption_ids: frozenset[str] = frozenset()) -> None:
     """导入到新运行，保留旧 Provider 身份和拒收证据；绝不编辑旧运行。
 
     新版分类可增加待译章节，但每个复用段落的字符、坐标及源文必须仍一致。
@@ -106,8 +108,10 @@ def import_cache(old_root: Path, root: Path, plan: dict, units: list, domain) ->
             reason = ['固定锚点内容不同']
         else:
             anchors = {'{v'+str(i)+'}': a['text'] for i,a in enumerate(new['anchors'])}
-            reason = validate_translation(row['source'], row['target'], domain, anchor_text=anchors)
-            reason += restored_content_errors(row['source'], row['target'], anchors)
+            caption = sid in caption_ids
+            target = project_cached_caption(row['source'], row['target']) if caption else row['target']
+            reason = validate_translation(row['source'], target, domain, anchor_text=anchors, caption=caption)
+            reason += restored_content_errors(row['source'], target, anchors)
         if reason:
             rejected.append({**row, 'errors': reason})
         else:

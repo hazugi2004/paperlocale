@@ -1,4 +1,5 @@
 """编译实际 App，检查拖放、断点身份、候选版本和审校状态。"""
+import os
 import shutil
 import subprocess
 import tempfile
@@ -59,6 +60,99 @@ final class TestOpenAIKeyStore: OpenAIKeyStoring {
 
     static func writeJSON(_ object: [String: Any], to url: URL) throws {
         try JSONSerialization.data(withJSONObject: object).write(to: url)
+    }
+
+    @MainActor static func verifyGeminiSettings(in directory: URL, pdf: URL) async throws {
+        let suite = "PaperLocale.GeminiTest." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let cli = directory.appendingPathComponent("fake gemini cli")
+        try #"""
+        #!/bin/sh
+        [ -z "${OPENAI_API_KEY-}" ] && [ -z "${PAPERLOCALE_API_KEY-}" ] || exit 3
+        if [ "$*" = "provider-models --provider gemini-api --json" ]; then
+            [ -z "${GEMINI_API_KEY-}" ] || exit 3
+            /bin/cat <<'JSON'
+        {"provider":"gemini-api","default_model":"fixture-model","models":[{"id":"fixture-model","label":"Test model","reasoning_efforts":["medium","xhigh"],"default_reasoning_effort":"medium"},{"id":"automatic","label":"Automatic","reasoning_efforts":[],"default_reasoning_effort":null}]}
+        JSON
+            exit 0
+        fi
+        [ "$1" = "run" ] || exit 2
+        shift 2
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --provider) provider="$2"; shift ;;
+                --model) model="$2"; shift ;;
+                --reasoning-effort) effort="$2"; shift ;;
+                --api-key-file) keyfile="$2"; shift ;;
+                --base-url|--api-key-env) exit 4 ;;
+            esac
+            shift
+        done
+        [ "$provider" = 'gemini-api' ] || exit 4
+        if [ -n "${keyfile-}" ]; then
+            [ "$model" = 'automatic' ] && [ -z "${effort-}${GEMINI_API_KEY-}" ] || exit 5
+            [ "$(/bin/cat "$keyfile")" = 'do-not-send-test-fixture' ] || exit 6
+            printf '%s\n' 'gemini-fake-file-run'
+        else
+            [ "$model" = 'recorded-gemini-model' ] && [ "$effort" = 'high' ] || exit 5
+            [ "${GEMINI_API_KEY-}" = 'gemini-fixture-environment-key' ] || exit 6
+            printf '%s\n' 'gemini-fake-environment-resume'
+        fi
+        """#.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        let job = TranslationJob(openAIKeyStore: TestOpenAIKeyStore(), preferences: preferences)
+        job.workspaceRoot = directory.appendingPathComponent("gemini-runs").path
+        job.cli = cli.path
+        job.provider = "gemini-api"
+        job.changeProvider()
+        for _ in 0..<300 {
+            if !job.geminiModelState.isLoading { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(job.hasGeminiEnvironmentKey)
+        precondition(job.geminiModel?.id == "fixture-model" && job.effort.isEmpty)
+        job.selectGeminiEffort("xhigh")
+        precondition(job.effort == "xhigh")
+        job.selectGeminiEffort("max")
+        precondition(job.effort == "xhigh")
+        job.selectGeminiModel("automatic")
+        precondition(job.geminiModel?.reasoningEfforts.isEmpty == true && job.effort.isEmpty)
+
+        let file = directory.appendingPathComponent("fake key file.txt")
+        try "do-not-send-test-fixture".write(to: file, atomically: true, encoding: .utf8)
+        precondition(!job.setGeminiKeyFile(directory))
+        precondition(job.setGeminiKeyFile(file) && job.geminiKeyFileIsReadable)
+        let saved = preferences.persistentDomain(forName: suite)
+        precondition(saved?.count == 1 && saved?[TranslationJob.geminiKeyFilePreference] as? String == file.path)
+        let reopened = TranslationJob(openAIKeyStore: TestOpenAIKeyStore(), preferences: preferences)
+        precondition(reopened.geminiKeyFile == file.path && reopened.apiKey.isEmpty)
+
+        job.acceptPDF(pdf)
+        try await waitForLoad(job, source: pdf)
+        job.start()
+        try await waitForLoad(job, source: pdf)
+        precondition(job.log.contains("gemini-fake-file-run") && job.notice == nil)
+        let run = job.runDirectory
+        try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+        try writeJSON(["source_pdf": pdf.path, "source_sha256": try PDFSnapshot.hashFile(pdf),
+                       "status": "collected", "layout_mode": "paragraph",
+                       "translation_provider": ["provider": "gemini-api", "model": "recorded-gemini-model",
+                                                "reasoning_effort": "high"]],
+            to: run.appendingPathComponent("run_manifest.json"))
+        job.loadRun(run)
+        try await waitForLoad(job, source: pdf)
+        precondition(job.hasRecordedProvider && job.provider == "gemini-api" && job.model == "recorded-gemini-model")
+        precondition(job.effort == "high" && job.geminiKeyFile == file.path)
+        job.selectGeminiModel("fixture-model")
+        job.selectGeminiEffort("medium")
+        precondition(job.model == "recorded-gemini-model" && job.effort == "high")
+        precondition(job.setGeminiKeyFile(nil) && job.geminiKeyFile.isEmpty)
+        precondition(preferences.object(forKey: TranslationJob.geminiKeyFilePreference) == nil)
+        precondition(FileManager.default.isReadableFile(atPath: file.path))
+        job.start()
+        try await waitForLoad(job, source: pdf)
+        precondition(job.log.contains("gemini-fake-environment-resume") && job.notice == nil)
     }
 
     @MainActor static func verifySourceIssueMarks(_ source: URL) throws {
@@ -279,6 +373,7 @@ final class TestOpenAIKeyStore: OpenAIKeyStoring {
         precondition(job.log.contains("运行出错：未通过") && !job.log.contains("PAPERLOCALE_ERROR"))
         job.showCurrentError()
         precondition(job.repairReport?.error_id == "new")
+        try await verifyGeminiSettings(in: directory, pdf: pdf)
         let cross = WorkspacePaths.runDirectory(pdf: "/Users/Shared/论文 source.pdf", root: "/Users/Shared/paperlocale")
         print("workspace=" + cross.path)
         print("drop, progress, UTF-8, report decoding passed")
@@ -293,7 +388,10 @@ final class TestOpenAIKeyStore: OpenAIKeyStoring {
                 *[str(path) for path in sources if path != entry], str(main), "-o", str(binary),
             ], capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
-            output = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20)
+            output = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20,
+                                    env={**os.environ, "GEMINI_API_KEY": "gemini-fixture-environment-key",
+                                         "OPENAI_API_KEY": "openai-fixture-environment-key",
+                                         "PAPERLOCALE_API_KEY": "compatible-fixture-environment-key"})
             self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
             self.assertIn('passed',output.stdout)
             from paperlocale.workspaces import run_directory

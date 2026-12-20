@@ -69,7 +69,11 @@ collect/render 版面引擎版本，并在 `render` 后记录候选 PDF 的 SHA-
 
 Provider 只负责把带稳定 ID 的片段批量翻译为结构化结果。它不得修改 PDF、跳过验证或直接发布输出。
 
-Codex Provider 只在本机调用官方 CLI 或 SDK，并使用只读沙箱。API Provider 的密钥只从环境变量读取。
+Codex Provider 在本机调用官方 CLI 或 SDK，并使用只读沙箱。Antigravity Provider 调用已登录的
+本机 `agy`，以标准输入传入待译批次、命中的术语及保护规则。合同修复请求还包含该批次的前次候选与校验反馈。PDF 的读取与重排由 PaperLocale 在本机处理。
+
+API Provider 支持从进程环境取密钥。Gemini API 也接受 `--api-key-file` 指定的单行本地文件，macOS App 保存文件路径。
+官方 OpenAI API 可由 macOS 钥匙串提供密钥。
 
 ## 上游版面接口边界
 

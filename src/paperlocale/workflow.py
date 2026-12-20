@@ -33,6 +33,7 @@ from .passthrough import (
     passthrough_segment_ids,
 )
 from .pipeline import translate_segment_file
+from .process_environment import local_helper_environment
 from .providers import TranslationProvider
 from .qa import _bound_preservation_report, inspect_pdf_pair
 from .references import (
@@ -625,14 +626,15 @@ def _recorded_segment_safety_configuration(
 def _provider_resume_identity(provenance: dict[str, object]) -> dict[str, object]:
     """返回决定断点能否续跑的 Provider 配置身份。
 
-    Codex CLI 会随桌面应用更新，其版本号是可审计的执行环境信息，
-    但不改变用户已锁定的 Provider、模型或推理强度。其他 Provider
-    仍使用完整 provenance 作为断点身份，不扩大兼容边界。
+    本机 CLI 的版本号用于审计执行环境。续跑沿用已锁定的 Provider、模型和档位。
+    其余 Provider 继续用完整 provenance 核对断点身份。
     """
 
     identity = dict(provenance)
     if identity.get("provider") == "codex-local":
         identity.pop("codex_cli_version", None)
+    elif identity.get("provider") == "antigravity-local":
+        identity.pop("agy_cli_version", None)
     return identity
 
 
@@ -642,7 +644,7 @@ def _record_provider_version_transition(
     recorded_provider: dict[str, object],
     current_provider: dict[str, object],
 ) -> None:
-    """记录同一 Codex 配置在断点间的 CLI 版本变化。"""
+    """记录同一本机 Provider 配置在断点间的 CLI 版本变化。"""
 
     history_value = manifest.get("translation_provider_history")
     if history_value is None:
@@ -683,6 +685,7 @@ def _layout_provenance(executable: str) -> dict[str, str]:
                 capture_output=True,
                 timeout=60,
                 check=False,
+                env=local_helper_environment(),
             )
             break
         except subprocess.TimeoutExpired as exc:
@@ -709,6 +712,7 @@ def _layout_provenance(executable: str) -> dict[str, str]:
             [str(interpreter), "-I", "-c",
              "from importlib.metadata import version; print(version('babeldoc'))"],
             capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,
+            env=local_helper_environment(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"无法从旧排版环境读取 BabelDOC 版本：{interpreter}") from exc
@@ -845,6 +849,7 @@ def _invoke(command: list[str], log_path: Path, timeout_seconds: int = 7200) -> 
         capture_output=True,
         timeout=timeout_seconds,
         check=False,
+        env=local_helper_environment(),
     )
     log_path.write_text(
         completed.stdout + "\n--- STDERR ---\n" + completed.stderr,

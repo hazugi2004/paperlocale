@@ -802,3 +802,75 @@ forest greenness	森林绿度	false	本文利用卫星归一化植被指数（ND
 Atmosphere-Land Exchange Inverse	大气–陆面交换反演模型	false	保留缩写 ALEXI。本文用该模型从遥感地表温度等数据估算实际蒸散通量。
 soil moisture–temperature feedback	土壤湿度–气温反馈	false	本文讨论土壤湿度与近地面气温之间的反馈如何影响中欧极端气温的预估。
 area-weighted average	面积加权平均	true	保留作为权重的网格面积及平均范围。本文第3页对TXx空间场和用于验证的观测格点资料分别在中欧区域（CEU）求面积加权平均。
+Global Land Data Assimilation System	全球陆面资料同化系统	false	保留 GLDAS，指以陆面模式与多源观测为基础的系统。
+surface forcing fields	地表强迫场	false	驱动陆面模式的气象输入场，具体变量与数据来源以原文为准。
+subgrid-scale variability	次网格尺度变异性	false	保留导致网格内部变异的具体变量或类别。
+optimal interpolation	最优插值	false	资料同化语境中保留 OI 和具体分析变量。
+land surface energy flux	陆面能量通量	false	保留感热、潜热或辐射通量的具体类别、符号及单位。
+net surface radiation	地表净辐射	false	保留向下或向上的正方向和计算分量。
+precipitation correction	降水订正	false	保留观测来源、范围和用于驱动陆面模式的订正方式。
+lysimeter	蒸渗仪	false	按原文保留称重式等仪器类型和观测尺度。
+trend signature	趋势特征	false	按原文保留趋势的方向、幅度和显著性。
+multi-product ensemble	多产品集合	false	保留所纳入的数据产品和集合统计量，区别于同一模式的多成员集合。
+forcing data	强迫资料	false	指驱动模式的外部输入，陆面模式语境也可译作驱动数据，保留变量与数据来源。
+land surface state	陆面状态	false	指陆面模式描述的状态量，例如土壤湿度和地表温度，用于初始化或同化；与陆面通量区分。
+incremental analysis update	增量分析更新	false	资料同化时将分析增量施加于背景场，保留缩写 IAU。
+cubed-sphere grid	立方球面网格	false	全球模式水平离散中的立方球面网格，与经纬网格区分。
+radiance assimilation	辐亮度资料同化	false	指卫星辐亮度等观测的同化，保留文中使用的仪器和通道。
+water year	水文年	false	按资料规定的起止月份划定，保留具体月份或水文年编号，区别于日历年。
+spectral unmixing	光谱解混	false	遥感中从混合像元光谱估计各端元及其占比。
+Taylor skill score	泰勒技巧评分	false	由相关与变率等信息计算的综合技巧指标，区别于泰勒图本身。
+snow depth	积雪深度	false	积雪垂直厚度，保留单位及 SD 缩写，区别于雪水当量和积雪覆盖率。
+pedotransfer function	土壤传递函数	false	用可测土壤属性估计难直接测量的土壤水力性质。
+soil hydraulic parameter	土壤水力参数	false	包括导水率、水分特征曲线等参数，保留各参数符号和单位。
+state augmentation	状态向量增广	false	将待估参数等纳入同化的状态向量，按场景说明哪些量参与更新。
+saturated soil hydraulic conductivity	饱和土壤导水率	false	保留符号和单位，指饱和土壤中的传导系数。
+soil moisture and evapotranspiration coupling strength	土壤湿度与蒸散发的耦合强度	false	关联文中 SECS 指标，说明使用的土壤湿度与蒸散发数据组合。
+triple collocation	三重配置法	false	根据三个独立来源的观测或估计量分析误差，保留原文假设和 TC 缩写。
+water-limited ET regime	水分限制型蒸散发状态	false	蒸散发受水分供给约束的状态。
+energy-limited regime	能量限制型蒸散发状态	false	陆面通量语境指蒸散发受可用能量约束的状态。
+vertically compound soil moisture drought	垂向复合土壤湿度干旱	false	指多个土层土壤湿度亏缺在垂向上并存的复合干旱，具体阈值沿用原文。
+vertically compound drought	垂向复合干旱	false	在分层土壤湿度研究中作为垂向复合土壤湿度干旱的简写。
+entire-profile mean soil moisture	全剖面平均土壤湿度	false	指所定义土壤剖面各层按原文方法汇总的平均土壤湿度。
+soil moisture depletion	土壤水分亏耗	false	描述土壤储水的消耗或减少，按上下文可包含不同深度土层。
+assimilation diagnostics	同化诊断	false	对同化系统的创新量、分析增量或验证误差等诊断。
+observation-minus-forecast	观测减预报	false	按原文保留观测在前、预报在后的减法方向。
+climatological rescaling	气候态重标定	false	依据样本气候态调整观测与模式的统计分布，具体变换按原文。
+surface energy imbalance	地表能量不平衡	false	指地表可用能量与所估湍流通量等预算项之间的差异，按文中公式和尺度解读。
+energy balance ratio	能量平衡比	false	依原文定义保留分子、分母、通量符号和求和顺序，勿与其倒数混用。
+inter-product agreement	产品间一致性	false	指独立资料产品间的一致程度，具体指标随论文定义。
+screen-level analysis	近地面气象要素分析	false	在本文的同化系统中指对标准近地面高度气温和湿度等要素的分析。
+tropical cyclone bogus	热带气旋伪观测资料	false	为资料同化构造的热带气旋伪观测；保留实际来源和构建方法。
+observing system experiment	观测系统试验	false	同化试验中改变实际观测资料用量以评估其影响，简称 OSE。
+plant hydraulics	植物水力过程	false	模型中涉及水分通过根、茎和叶输运以及气孔响应的过程。
+hydraulic redistribution	水力再分配	false	由土壤各层水势梯度驱动、经根系发生的层间水分再分配。
+root water uptake	根系吸水	false	植物通过根系从各土层吸收水分的过程。
+leaf water potential	叶水势	false	描述叶片水分状态的水势；按原文区分阳叶和阴叶及单位。
+unbiased root-mean-square error	无偏均方根误差	false	表示去除平均偏差后残差的均方根，常用缩写 ubRMSE。
+core validation site	核心验证站点	false	适用于原文用来开展主要验证的地面站点。
+upward recharge	向上补给	false	本文指深层水分向上为较浅土层补给，方向应保留。
+permutation feature importance	置换特征重要性	false	通过置换某项输入并考察预测性能变化来度量特征重要性。
+multivariate random forest	多变量随机森林	false	按原文定义保留预测变量和响应变量各自的维数。
+emulator	代理模型	false	在高成本数值模式近似场景中使用，具体保留代理对象及训练范围。
+aerosol data assimilation	气溶胶资料同化	false	此处通过同化观测约束模式中的气溶胶变量，保留观测类型和受约束变量。
+gravity wave drag	重力波拖曳	false	重力波输送动量并沉积后对背景流施加的动量强迫，保留 GWD 及参数化类别。
+mass conservation	质量守恒	false	核对守恒的具体物质、预算范围和资料同化过程中施加的约束。
+topology framework	拓扑框架	false	本文按趋势的方向、幅度及显著性刻画产品在对比集合中的相对角色。
+surface turbulent flux	地表湍流通量	false	地表与大气通过湍流交换的通量。陆面能量收支语境下通常指感热通量和潜热通量。
+precipitation forcing	降水强迫	false	作为陆面模式输入的降水资料，保留观测订正或再分析来源。
+snow data assimilation	积雪资料同化	false	以积雪相关观测约束再分析状态，保留观测种类及适用地形条件。
+vertical buffering capacity	垂向缓冲能力	false	单个土层亏水时，其他土层仍可提供植物可利用水分或较湿环境的能力。
+hydraulic failure in plants	植物水力失效	false	严重水分胁迫下植物水分运输功能失效，保留原文给出的条件。
+dry surface layer	干燥土壤表层	false	地表蒸发的土壤阻力参数化中，指近地表的干燥土层。
+International Land Model Benchmarking	国际陆面模式基准评估	false	ILAMB 的英文项目名称，用于多模式与观测的统一基准评估。
+forcing uncertainty	强迫资料不确定性	false	陆面模拟中指输入气象强迫资料及其差异带来的不确定性。
+satellite phenology	卫星遥感物候	false	依据卫星遥感资料得到的物候时序或指标。
+cosmic-ray neutron sensor	宇宙射线中子传感器	false	保留 CRNS，利用中子信号推估特定空间足迹和有效深度内的土壤含水量。
+saturated soil matric potential	饱和土壤基质势	false	保留陆面模式参数的原符号、单位、符号约定与饱和限定。
+open-loop	开环	false	在土壤湿度同化语境中指未同化目标亮温观测的模式基线，原文还用作开环模拟。
+brightness temperature assimilation	亮温同化	false	将微波亮温观测纳入同化系统，区别于直接同化反演土壤湿度。
+microwave soil roughness	微波土壤粗糙度	false	指微波辐射传输描述的土壤表面粗糙度，具体参数含义随模型定义。
+vertical coupling	垂向耦合	false	本文讨论浅层和深层土壤水分之间的联系。
+flux tower	通量塔	false	用于观测近地面大气与地表之间的通量，数据来源和处理按原文。
+energy balance closure correction	能量平衡闭合校正	false	指按原文选定规则校正湍流通量或相关能量项，以处理预算闭合差。
+reference measurement height	参考测量高度	false	指通量和气象测量在原文数据集中的参考高度，保留单位与基准。

@@ -134,11 +134,48 @@ def _csiro_author_year_entry(text: str) -> bool:
     return bool(re.match(rf"^{author}(?:,\s+{author})*\s+\((?:18|19|20)\d{{2}}[a-z]?\)\s+\S", text))
 
 
+def _author_year_reference_start(text):
+    return (re.match(r"^[^\W\d_][\w'’ .‐–-]{0,55},\s+[A-Z]\.", text)
+            and re.search(r"\((?:18|19|20)\d{2}[a-z]?\)\.", text))
+
+
+def _acknowledgment_sidebar(lines, styled, heading_x, heading_top, heading_bottom, width, height):
+    """识别横跨主栏书目起点的独立窄致谢栏，返回该栏的原生文本行。"""
+    heading_height = heading_bottom - heading_top
+    left = sorted((line for line in lines if line[0] < heading_x - .5 and line[1] < .94 * height),
+                  key=lambda line: (line[1], line[0]))
+    headings = [line for line in left if line[:2] in styled and line[3] < heading_top
+                and re.fullmatch(r'Acknowledg(?:e)?ments?:?', line[4], re.I)]
+    if len(headings) != 1 or (heading_x, heading_top) not in styled:
+        return set()
+    [heading] = headings
+    main = sorted((line for line in lines if abs(line[0] - heading_x) <= 2
+                   and heading_bottom <= line[1] < .94 * height and line[2] >= .66 * width),
+                  key=lambda line: line[1])
+    if (len(main) < 3 or main[0][1] - heading_bottom > 2 * heading_height
+            or not _author_year_reference_start(main[0][4])
+            or not any(_author_year_reference_start(line[4]) for line in main[1:12])):
+        return set()
+
+    side = [line for line in left if line[1] >= heading[1]]
+    # 致谢正文须从标题连续排至书目起点下方，列宽和左沿始终分离。
+    # 中断、另一个标题或左栏作者－年份书目均保留原来的双栏判断。
+    if (sum(line[1] < heading_top for line in side[1:]) < 2
+            or sum(line[1] >= heading_bottom for line in side) < 3
+            or any(line[2] > heading_x - 2 or abs(line[0] - heading[0]) > 2 for line in side)
+            or any(line[:2] in styled or _author_year_reference_start(line[4]) for line in side[1:])
+            or any(not 0 <= current[1] - previous[3] <= .6 * (previous[3] - previous[1])
+                   for previous, current in zip(side, side[1:]))):
+        return set()
+    return set(side)
+
+
 def _reference_geometry(
     source_pdf: Path, *, supplementary_boundary: bool = False, styled_boundaries: bool = False,
     visual_exclusions: list[dict] | None = None,
     wiley_reference_heading: bool = False,
     csiro_gutters: dict[int, float] | None = None,
+    acknowledgment_sidebars: bool = False,
 ) -> tuple[list[int], str | None, tuple[str, ...], list[dict[str, object]]]:
     """返回标题页、标题后区域和由 PDF 坐标确定的左侧稿件行号。
 
@@ -160,6 +197,8 @@ def _reference_geometry(
     headings: list[tuple[int, float, float, float, float]] = []
     page_text_lines: list[list[tuple[float, float, float, float, str]]] = []
     page_line_entries: list[list[tuple[float, float, str]]] = []
+    horizontal_lines = []
+    styled_lines = []
     two_column_pages: set[int] = set()
     page_sizes: list[tuple[float, float]] = []
     try:
@@ -173,6 +212,7 @@ def _reference_geometry(
             page_sizes.append((page.rect.width, page.rect.height))
             text_lines: list[tuple[float, float, float, float, str]] = []
             line_entries: list[tuple[float, float, str]] = []
+            horizontal, styled = [], set()
             for block in page.get_text("dict")["blocks"]:
                 for line in block.get("lines", []):
                     if csiro_gutters is not None and line['dir'] != (1, 0):
@@ -211,15 +251,13 @@ def _reference_geometry(
                             and all(span['flags'] & 16 or re.fullmatch(r'AdvOT[0-9a-fA-F]+[.]B', span['font'])
                                     for span in line['spans'] if span['text'].strip())):
                         wiley_headings.add((page_index, float(bbox[0]), float(bbox[1])))
-                    text_lines.append(
-                        (
-                            float(bbox[0]),
-                            float(bbox[1]),
-                            float(bbox[2]),
-                            float(bbox[3]),
-                            line_text,
-                        )
-                    )
+                    item = (*map(float, bbox), line_text)
+                    text_lines.append(item)
+                    if acknowledgment_sidebars and line['dir'] == (1, 0):
+                        horizontal.append(item)
+                        if all(span['flags'] & 16 or re.search(r'(?:Bold|[.]B)$', span['font'])
+                               for span in line['spans'] if span['text'].strip()):
+                            styled.add(item[:2])
             # 两栏必须同时有多行、各自完全位于中线一侧的正文证据；
             # 居中的公式、行号或一条短页眉不足以触发栏序重排。
             middle = float(page.rect.width) / 2
@@ -235,6 +273,8 @@ def _reference_geometry(
                 text_lines.sort(key=lambda line: (line[0] >= middle, line[1], line[0]))
             page_text_lines.append(text_lines)
             page_line_entries.append(line_entries)
+            horizontal_lines.append(horizontal)
+            styled_lines.append(styled)
             line_numbers = [entry[2] for entry in line_entries]
             heading_lines = [line for line in text_lines if heading_matches(line[4], line_numbers)]
             def in_visual(line):
@@ -263,6 +303,9 @@ def _reference_geometry(
         return heading_pages, None, (), []
 
     heading_page, heading_x0, heading_top, heading_bottom, heading_page_width = headings[0]
+    sidebar = (_acknowledgment_sidebar(horizontal_lines[heading_page], styled_lines[heading_page],
+                                        heading_x0, heading_top, heading_bottom, *page_sizes[heading_page])
+               if acknowledgment_sidebars else set())
     margin_counts = Counter(
         line[4] for index, lines in enumerate(page_text_lines) for line in lines
         if line[3] < page_sizes[index][1] * 0.08 or line[1] > page_sizes[index][1] * 0.94
@@ -274,6 +317,8 @@ def _reference_geometry(
     region_boundary: tuple[int, float] | None = None
     for page_index in range(heading_page, len(page_text_lines)):
         for line in page_text_lines[page_index]:
+            if page_index == heading_page and line in sidebar:
+                continue
             width, height = page_sizes[page_index]
             in_margin = line[3] < height * 0.08 or line[1] > height * 0.94
             if in_margin and (margin_counts[line[4]] > 1 or line[4].strip().isdigit() or

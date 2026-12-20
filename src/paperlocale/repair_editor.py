@@ -35,7 +35,7 @@ def check_edits(root: Path, error_id: str, edits: dict) -> list[dict]:
         if sid not in segments:
             raise ValueError('片段已不属于当前翻译集合')
         source = segments[sid]
-        errors = validate_translation(source, target, domain)
+        errors = validate_translation(source, target, domain, caption=sid in context.get('caption_segment_ids', ()))
         errors += restored_content_errors(source, target, context['anchors'].get(sid, {}))
         result.append({'id': sid, 'source': source, 'target': target, 'errors': errors})
     return result

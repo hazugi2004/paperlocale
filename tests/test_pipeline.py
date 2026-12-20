@@ -71,6 +71,36 @@ class _RepairingProvider(TranslationProvider):
 
 
 class PipelineTest(unittest.TestCase):
+    def test_untranslated_model_word_uses_existing_targeted_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_path, target_path = root / "segments.jsonl", root / "translations.jsonl"
+            source = "The two flows are coupled."
+            sid = segment_id(source)
+            bad = "这两种流量是combined结果。"
+            good = "两种流量相互耦合。"
+            write_jsonl_atomic(source_path, [{"id": sid, "source": source}])
+            domain = load_domain_pack("atmospheric-science")
+            provider = _RepairingProvider(source, bad, good)
+            self.assertEqual(translate_segment_file(segments_path=source_path, translations_path=target_path,
+                                                   provider=provider, domain=domain), (0, 1))
+            self.assertEqual(len(provider.contexts), 2)
+            previous, errors = provider.contexts[1].repair_feedback[sid]
+            self.assertEqual(previous, bad)
+            self.assertTrue(errors[0].startswith("mixed_prose "))
+            self.assertEqual(read_jsonl(target_path)[0]["target"], good)
+            self.assertFalse((root / "rejected_translations.jsonl").exists())
+
+            write_jsonl_atomic(target_path, [{"id": sid, "source": source, "target": bad}])
+            cached = _SingleSegmentProvider({source: good})
+            self.assertEqual(translate_segment_file(segments_path=source_path, translations_path=target_path,
+                                                   provider=cached, domain=domain), (0, 1))
+            self.assertEqual(cached.calls, 1)
+            self.assertEqual(read_jsonl(target_path)[0]["target"], good)
+            archive = read_jsonl(root / "quantity_cache_rejections.jsonl")
+            self.assertEqual(archive[0]["origin"], "cached_prose_validation")
+            self.assertEqual(archive[0]["target"], bad)
+
     def test_old_quantity_cache_is_archived_and_only_invalid_row_retranslated(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); source=root/'segments.jsonl'; target=root/'translations.jsonl'

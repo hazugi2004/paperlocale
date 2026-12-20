@@ -1,8 +1,7 @@
 import Foundation
 import CryptoKit
 
-// 只生成 CLI 参数，不包含密钥。服务能力来自 PaperLocale 当前的 Provider 合同：
-// 只有 Codex 接收推理档位。官方 OpenAI API 使用固定端点。
+// 只生成 CLI 参数。Codex 与 Antigravity 使用本机登录态，官方 API 使用固定端点。
 struct TranslationOptions {
     var pdf: String
     var runDirectory: String
@@ -15,17 +14,44 @@ struct TranslationOptions {
     var layoutMode = "paragraph"
     var domain = "atmospheric-science"
     var referencePolicy = "preserve"
+    var agyBin = ""
+    var geminiKeyFile = ""
+
+    static func usesLocalLogin(_ provider: String) -> Bool {
+        provider == "codex-local" || provider == "antigravity-local"
+    }
+
+    static func usesCustomEndpoint(_ provider: String) -> Bool {
+        !usesLocalLogin(provider) && provider != "openai-api" && provider != "gemini-api"
+    }
 
     // 每个翻译进程只接收当前服务的密钥。检查和导出无需 API 凭据。
     static func keyEnvironment(_ inherited: [String: String], provider: String,
-                               key: String, includeKey: Bool) -> [String: String] {
+                               key: String, includeKey: Bool, geminiKeyFile: String = "") -> [String: String] {
         var environment = inherited
         environment.removeValue(forKey: "OPENAI_API_KEY")
         environment.removeValue(forKey: "PAPERLOCALE_API_KEY")
-        if includeKey && provider != "codex-local" {
-            let name = provider == "openai-api" ? "OPENAI_API_KEY" : "PAPERLOCALE_API_KEY"
-            environment[name] = key.isEmpty ? inherited[name] : key
+        environment.removeValue(forKey: "GEMINI_API_KEY")
+        if includeKey && !usesLocalLogin(provider) {
+            if provider == "gemini-api" {
+                // 选了文件时，CLI 直接读取该文件。窗口里的其他服务密钥不会沿用。
+                if geminiKeyFile.isEmpty { environment["GEMINI_API_KEY"] = inherited["GEMINI_API_KEY"] }
+            } else {
+                let name = provider == "openai-api" ? "OPENAI_API_KEY" : "PAPERLOCALE_API_KEY"
+                environment[name] = key.isEmpty ? inherited[name] : key
+            }
         }
+        return environment
+    }
+
+    static func cliEnvironment(provider: String, key: String, includeKey: Bool,
+                               geminiKeyFile: String = "") -> [String: String] {
+        var environment = keyEnvironment(ProcessInfo.processInfo.environment, provider: provider,
+            key: key, includeKey: includeKey, geminiKeyFile: geminiKeyFile)
+        // 从 Finder 启动时也能定位用户安装的 CLI 和兼容脚本。
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        environment["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+        environment["PYTHONUNBUFFERED"] = "1"
         return environment
     }
 
@@ -37,14 +63,103 @@ struct TranslationOptions {
         if referencePolicy != "preserve" { args += ["--reference-policy", referencePolicy] }
         if provider == "codex-local" {
             args += ["--reasoning-effort", effort]
+        } else if provider == "antigravity-local" {
+            if !effort.isEmpty { args += ["--reasoning-effort", effort] }
+            if !agyBin.isEmpty { args += ["--agy-bin", agyBin] }
         } else if provider == "openai-api" {
             args += ["--api-key-env", "OPENAI_API_KEY"]
+        } else if provider == "gemini-api" {
+            if !effort.isEmpty { args += ["--reasoning-effort", effort] }
+            if !geminiKeyFile.isEmpty { args += ["--api-key-file", geminiKeyFile] }
         } else {
             args += ["--base-url", baseURL, "--api-key-env", "PAPERLOCALE_API_KEY"]
         }
         if !outputPDF.isEmpty { args += ["--output-pdf", outputPDF] }
         if !runQA && layoutMode != "legacy" { args += ["--no-qa"] }
         return args
+    }
+}
+
+struct GeminiModelCatalog: Decodable {
+    struct Model: Decodable, Identifiable {
+        let id: String
+        let label: String
+        let reasoningEfforts: [String]
+        let defaultReasoningEffort: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, label
+            case reasoningEfforts = "reasoning_efforts"
+            case defaultReasoningEffort = "default_reasoning_effort"
+        }
+    }
+
+    let provider: String
+    let models: [Model]
+    let defaultModel: String
+
+    enum CodingKeys: String, CodingKey {
+        case provider, models
+        case defaultModel = "default_model"
+    }
+
+    enum CatalogError: LocalizedError {
+        case command, response
+
+        var errorDescription: String? {
+            switch self {
+            case .command: return "无法读取 Gemini 模型目录。请在翻译设置中选择支持 Gemini API 的 PaperLocale CLI。"
+            case .response: return "PaperLocale CLI 返回的 Gemini 模型目录无效。请核对 App 和 CLI 版本。"
+            }
+        }
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        let catalog = try? JSONDecoder().decode(Self.self, from: data)
+        guard let catalog, catalog.provider == "gemini-api",
+              catalog.models.contains(where: { $0.id == catalog.defaultModel }),
+              Set(catalog.models.map(\.id)).count == catalog.models.count,
+              catalog.models.allSatisfy({ model in
+                  validIdentifier(model.id) && !model.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                  Set(model.reasoningEfforts).count == model.reasoningEfforts.count &&
+                  model.reasoningEfforts.allSatisfy(validIdentifier) &&
+                  (model.defaultReasoningEffort.map(model.reasoningEfforts.contains) ?? true)
+              }) else { throw CatalogError.response }
+        return catalog
+    }
+
+    private static func validIdentifier(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+        }
+    }
+
+    static func load(cli: String) async throws -> Self {
+        // 目录来自 CLI 的本地能力表。查询不接触密钥文件，也不向子进程传 API 密钥。
+        let environment = TranslationOptions.cliEnvironment(provider: "gemini-api", key: "", includeKey: false)
+        return try await Task.detached(priority: .userInitiated) {
+            let task = Process()
+            let pipe = Pipe()
+            task.executableURL = URL(fileURLWithPath: cli)
+            task.arguments = ["provider-models", "--provider", "gemini-api", "--json"]
+            task.environment = environment
+            task.standardInput = FileHandle.nullDevice
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            do {
+                try task.run()
+            } catch {
+                throw CatalogError.command
+            }
+            let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
+            // 初次启动 CLI 还需载入本机 PDF 依赖。高负载时也给冷启动留出时间。
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
+            defer { timeout.cancel() }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else { throw CatalogError.command }
+            return try decode(data)
+        }.value
     }
 }
 

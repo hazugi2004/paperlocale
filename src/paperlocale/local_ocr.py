@@ -16,13 +16,16 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+from .process_environment import local_helper_environment
+
 
 def recognize_crop(image: Path) -> dict:
     """输入局部 PNG 路径，输出文本、引擎及置信度；不改变输入图片。"""
     executable = shutil.which('tesseract')
     if executable:
         result = subprocess.run([executable, str(image), 'stdout', '-l', 'eng', '--psm', '7', 'tsv'],
-                                capture_output=True, text=True, timeout=60, check=True)
+                                capture_output=True, text=True, timeout=60, check=True,
+                                env=local_helper_environment())
         words = [r for r in csv.DictReader(io.StringIO(result.stdout), delimiter='\t')
                  if r['text'].strip() and float(r['conf']) >= 0]
         return {'engine': 'tesseract', 'text': ' '.join(r['text'] for r in words),
@@ -30,7 +33,8 @@ def recognize_crop(image: Path) -> dict:
     swift = shutil.which('swift') if sys.platform == 'darwin' else None
     if swift:
         result = subprocess.run([swift, str(Path(__file__).with_name('local_ocr.swift')), str(image)],
-                                capture_output=True, text=True, timeout=60, check=True)
+                                capture_output=True, text=True, timeout=60, check=True,
+                                env=local_helper_environment())
         return {'engine': 'apple-vision', **json.loads(result.stdout)}
     return {'engine': None, 'text': '', 'confidence': 0, 'error': '未安装本地 OCR 引擎'}
 

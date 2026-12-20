@@ -479,34 +479,51 @@ private struct TranslationSettings: View {
                 Section("服务与模型") {
                     if job.hasRecordedProvider {
                         LabeledContent("当前断点", value: "\(job.provider) · \(job.model)")
-                        if job.provider == "codex-local" { LabeledContent("推理强度", value: job.effort) }
+                        if !job.effort.isEmpty, TranslationOptions.usesLocalLogin(job.provider) || job.provider == "gemini-api" {
+                            LabeledContent("推理强度", value: job.provider == "gemini-api" ? geminiEffortLabel(job.effort) : job.effort)
+                        }
                     } else {
                         Picker("翻译服务", selection: Binding(get: { job.provider }, set: { job.provider = $0; job.changeProvider() })) {
                             Text("GPT（Codex）").tag("codex-local")
+                            Text("Antigravity CLI").tag("antigravity-local")
                             Text("OpenAI API（独立计费）").tag("openai-api")
+                            Text("Gemini API").tag("gemini-api")
                             Text("其他（兼容 API）").tag("openai-compatible")
                             Text("Qwen（翻译模型）").tag("qwen-mt")
                         }
                         if job.provider == "openai-api" {
                             openAIModelPicker
+                        } else if job.provider == "gemini-api" {
+                            geminiModelPicker
                         } else {
                             Picker("具体模型", selection: Binding(get: { job.selectedModel }, set: { job.selectedModel = $0; job.changeModel() })) {
                                 ForEach(job.modelChoices, id: \.self) { Text($0) }
                             }
                             if job.selectedModel == "自定义" { TextField("模型名称", text: $job.model) }
                         }
-                        if job.provider == "codex-local" {
+                        if job.provider == "codex-local" || (job.provider == "antigravity-local" && job.selectedModel == "自定义") {
                             Picker("推理强度", selection: $job.effort) {
-                                ForEach(job.effortChoices, id: \.self) { Text($0) }
+                                ForEach(job.effortChoices, id: \.self) { effort in
+                                    Text(effort.isEmpty ? "按模型标识" : effort).tag(effort)
+                                }
                             }
                         }
                     }
-                    if job.provider != "codex-local" {
+                    if job.provider == "antigravity-local" {
+                        TextField("Antigravity CLI 路径（可选）", text: $job.agyBin)
+                        Text("使用本机 agy 登录。用 agy models 查看可用的模型标识。翻译时会发送待译片段。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if !TranslationOptions.usesLocalLogin(job.provider) {
                         if job.provider == "openai-api" {
                             LabeledContent("API 地址", value: "api.openai.com")
                             Text("请选择支持 Responses API 结构化输出的模型。开始翻译后，待译文本会发送到 OpenAI，并按 API 用量计费。")
                                 .font(.caption).foregroundStyle(.secondary)
                             openAIKeyFields
+                        } else if job.provider == "gemini-api" {
+                            LabeledContent("API 地址", value: "generativelanguage.googleapis.com")
+                            geminiKeyFields
+                            Text("开始翻译后，待译文本会发送到 Google 的 Gemini API。")
+                                .font(.caption).foregroundStyle(.secondary)
                         } else {
                             TextField("API 地址", text: $job.baseURL).disabled(job.hasRecordedProvider)
                             SecureField("API 密钥（仅本次使用）", text: $job.apiKey)
@@ -564,6 +581,7 @@ private struct TranslationSettings: View {
         .onAppear {
             initialCLI = job.cli
             job.loadOpenAIModels(automatically: true)
+            job.loadGeminiModels(automatically: true)
         }
         .onDisappear { if initialCLI != job.cli { job.saveCLIPath() } }
     }
@@ -611,6 +629,66 @@ private struct TranslationSettings: View {
             Text(reason).font(.caption).foregroundStyle(.orange)
         default:
             EmptyView()
+        }
+    }
+
+    private func geminiEffortLabel(_ value: String) -> String {
+        value == "xhigh" ? "Extra" : value
+    }
+
+    @ViewBuilder private var geminiModelPicker: some View {
+        let models = job.geminiModelState.catalog?.models ?? []
+        HStack {
+            Picker("API 模型", selection: Binding(get: { job.model }, set: job.selectGeminiModel)) {
+                if job.geminiModel == nil {
+                    Text(job.model.isEmpty ? "请选择模型" : job.model).tag(job.model)
+                }
+                ForEach(models) { model in Text(model.label).tag(model.id) }
+            }
+            .disabled(models.isEmpty)
+            Button(models.isEmpty ? "读取模型" : "刷新模型") { job.loadGeminiModels() }
+                .disabled(job.geminiModelState.isLoading)
+        }
+        if let model = job.geminiModel, !model.reasoningEfforts.isEmpty {
+            Picker("推理强度", selection: Binding(get: { job.effort }, set: job.selectGeminiEffort)) {
+                let title = model.defaultReasoningEffort.map { "默认（\(geminiEffortLabel($0))）" } ?? "默认"
+                Text(title).tag("")
+                ForEach(model.reasoningEfforts, id: \.self) { value in
+                    Text(geminiEffortLabel(value)).tag(value)
+                }
+            }
+        }
+        switch job.geminiModelState {
+        case .loading:
+            ProgressView("正在读取 CLI 支持的模型…").controlSize(.small)
+        case .failed(let reason):
+            Text(reason).font(.caption).foregroundStyle(.orange)
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder private var geminiKeyFields: some View {
+        if !job.geminiKeyFile.isEmpty {
+            LabeledContent("密钥文件") {
+                Text(URL(fileURLWithPath: job.geminiKeyFile).lastPathComponent)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            if !job.geminiKeyFileIsReadable {
+                Text("之前选择的密钥文件已无法读取。").font(.caption).foregroundStyle(.orange)
+            }
+        } else if job.hasGeminiEnvironmentKey {
+            LabeledContent("API 凭据", value: "启动环境中的 GEMINI_API_KEY")
+        }
+        HStack {
+            Button(job.geminiKeyFile.isEmpty ? "选择密钥文件…" : "更换密钥文件…", action: job.selectGeminiKeyFile)
+            if !job.geminiKeyFile.isEmpty {
+                Button("忘记路径") { job.setGeminiKeyFile(nil) }
+            }
+        }
+        if job.geminiKeyFile.isEmpty, !job.hasGeminiEnvironmentKey {
+            Text("可选择仅包含 API 密钥的本地文本文件，或使用启动环境中的 GEMINI_API_KEY。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 }

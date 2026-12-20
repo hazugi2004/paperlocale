@@ -7,6 +7,7 @@
 from collections import Counter
 from pathlib import Path
 import re
+import unicodedata
 import pymupdf as fitz
 
 # 刊名、出版社家族、具有刊物区分能力的 DOI/页眉标记。不可只用出版社名，
@@ -64,15 +65,22 @@ PUBLICATION_PROFILES_V3 = [*PUBLICATION_PROFILES, (
     'Nature Geoscience', 'nature',
     r'^(?:nature[ \t]+geoscience|(?:doi[ \t]*:[ \t]*)?(?:https?://(?:dx\.)?doi\.org/)?10\.1038/s41561-[\w.-]+)$',
 )]
-JOURNAL_RULES_VERSION = 3
+JOURNAL_RULES_VERSION = 4
 DOI_LINE = re.compile(r'(?:doi\s*:\s*)?(?:https?://(?:dx\.)?doi\.org/)?10\.\d{4,9}/\S+', re.I)
 JOURNAL_SITE_LINE = re.compile(r'(?:journal homepage:\s*)?(?:https?://)?(?P<site>[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/\S+)', re.I)
+WILEY_USAGE_NOTICE = re.compile(
+    r'\d{8},\s*\d{4},\s*\d+,\s*Downloaded from\s+'
+    r'https://(?:[a-z0-9-]+\.)?onlinelibrary\.wiley\.com/doi/10\.\d{4,9}/\S+'
+    r'\s+by\s+.+?,\s*Wiley Online Library on\s*\[\d{1,2}/\d{1,2}/\d{4}\]\s*\.\s*'
+    r'See the Terms and Conditions\s*\(https://onlinelibrary\.wiley\.com/terms-and-conditions\)'
+    r'\s+on Wiley Online Library for rules of use;\s*OA articles are governed by the applicable Creative Commons License\.?', re.I)
 
 
 def journal_profiles(rules_version):
     if rules_version == 1:
         return PROFILES
-    if rules_version in (2, 3):
+    # v4 只增加对原生页边下载声明的辨识，不改变刊名匹配。
+    if rules_version in (2, 3, 4):
         publication_profiles = PUBLICATION_PROFILES if rules_version == 2 else PUBLICATION_PROFILES_V3
         return [row for row in PROFILES if row[0] != 'Atmospheric Research'] + publication_profiles
     raise ValueError(f'不支持的刊名规则版本：{rules_version}')
@@ -369,6 +377,200 @@ def csiro_front_matter(document, detections):
     return 0, None, set(), {}
 
 
+AMS_RECEIVED_LINE = re.compile(r'\(Manuscript received \d{1,2} [A-Z][a-z]+ \d{4}, '
+                               r'in final form \d{1,2} [A-Z][a-z]+ \d{4}\)')
+JCLI_PRINT_DOI = re.compile(r'DOI:\s*10\.1175/JCLI-D-\d{2}-\d{4}\.\d+', re.I)
+
+
+def _ams_native_lines(raw):
+    for block in raw:
+        for line in block.get('lines', []):
+            if tuple(line['dir']) != (1, 0):
+                continue
+            spans = [(s, ''.join(c['c'] for c in s['chars'])) for s in line['spans']]
+            if any(value.strip() for _, value in spans):
+                yield fitz.Rect(line['bbox']), spans
+
+
+def _ams_centered_lines(lines, page_rect):
+    return sorted(((rect, spans) for rect, spans in lines
+                   if rect.y0 <= page_rect.height / 2
+                   and abs((rect.x0 + rect.x1) / 2 - page_rect.width / 2) <= .04 * page_rect.width),
+                  key=lambda item: item[0].y0)
+
+
+def _ams_line_text(spans):
+    return unicodedata.normalize('NFKC', ''.join(text for _, text in spans)).strip()
+
+
+def _ams_italic(span):
+    return span['flags'] & fitz.TEXT_FONT_ITALIC or span['font'].endswith('-I')
+
+
+def ams_author_frontmatter(raw, page_rect):
+    """核实 AMS 首页标题与摘要之间相互对应的作者字母上标和斜体单位。"""
+    centered = _ams_centered_lines(_ams_native_lines(raw), page_rect)
+    front = []
+    for rect, spans in centered:
+        if ''.join(text for _, text in spans).strip().upper() == 'ABSTRACT':
+            break
+        front.append((rect, spans))
+    else:
+        return {}
+    if not front:
+        return {}
+    title_size = max(span['size'] for _, spans in front for span, text in spans if text.strip())
+    title_bottom = max(rect.y1 for rect, spans in front
+                       if any(text.strip() and abs(span['size'] - title_size) < .1 for span, text in spans))
+
+    # 作者上标与单位前的索引使用不同基线。仅当两处确切的字母集合一致，
+    # 并且单位从 a 连续排下去，才保护整个字母对应的作者和单位栏。
+    authors, affiliations, markers = [], [], set()
+    received = None
+    for rect, spans in front:
+        if rect.y0 <= title_bottom:
+            continue
+        ink = [(span, text) for span, text in spans if text.strip()]
+        size = max(span['size'] for span, _ in ink)
+        baseline = max(span['origin'][1] for span, _ in ink)
+        lead, label = ink[0]
+        if (authors and len(ink) >= 2 and re.fullmatch('[a-z]', label.strip())
+                and lead['size'] < .85 * size and abs(lead['origin'][1] - baseline) < .1 * size
+                and all(_ams_italic(span) for span, _ in ink[1:])
+                and ', ' in ''.join(value for _, value in ink[1:])):
+            if (label.strip() != chr(ord('a') + len(affiliations)) or
+                    affiliations and rect.y0 - affiliations[-1].y0 > 1.8 * size):
+                return {}
+            affiliations.append(rect)
+            continue
+        if affiliations:
+            # 收讫日期是作者栏下独立的出版记录。只在上述两组索引确证后
+            # 才保留这条格式固定的整行，同一范围内的其他文字仍按普通规则。
+            if AMS_RECEIVED_LINE.fullmatch(_ams_line_text(spans)):
+                received = tuple(rect)
+            break
+        raised = [text.strip() for span, text in ink
+                  if span['size'] < .85 * size and baseline - span['origin'][1] > .2 * size]
+        names = ''.join(text if baseline - span['origin'][1] < .1 * size else ' '
+                        for span, text in spans)
+        if (not raised or not all(re.fullmatch(r'[a-z](?:,\s*[a-z])*', text) for text in raised)
+                or title_size < 1.15 * size or not names.isupper()
+                or len(re.findall(r'[^\W\d_]+', names)) < 2):
+            return {}
+        markers.update(re.findall('[a-z]', ','.join(raised)))
+        authors.append(rect)
+    if len(affiliations) < 3 or markers != {chr(ord('a') + i) for i in range(len(affiliations))}:
+        return {}
+    metadata = {tuple(rect): 'AMS 首页作者与单位原样保留' for rect in authors + affiliations}
+    if received is not None:
+        metadata[received] = 'AMS 首页稿件收讫日期原样保留'
+    return metadata
+
+
+def _jcli_line_evidence(spans):
+    """只使用真实字号、基线和字体区分字母索引、姓名行与斜体地址。"""
+    ink = [(span, text) for span, text in spans if text.strip()]
+    size = max(span['size'] for span, _ in ink)
+    baseline = max(span['origin'][1] for span, _ in ink)
+    lead, label = ink[0]
+    indexed = (re.fullmatch(r'[a-z]', label.strip()) and lead['size'] < .85 * size
+               and abs(lead['origin'][1] - baseline) < .1 * size)
+    native = ink[1:] if indexed else ink
+    if native and all(_ams_italic(span) for span, _ in native):
+        return 'address', label.strip() if indexed else '', size
+    raised = [text.strip() for span, text in ink if baseline - span['origin'][1] > .2 * size
+              and span['size'] < .85 * size]
+    names = ''.join(text if baseline - span['origin'][1] < .1 * size else ' '
+                    for span, text in spans)
+    if (not indexed and not any(_ams_italic(span) for span, _ in ink)
+            and names.isupper() and not any(char.isdigit() for char in names)
+            and len(re.findall(r'[^\W\d_]+', names)) >= 2
+            and all(re.fullmatch(r'[a-z](?:,\s*[a-z])*', marker) for marker in raised)):
+        return 'author', ''.join(re.findall(r'[a-z]', ','.join(raised))), size
+    return '', '', size
+
+
+def _jcli_indexed_author_units(rows, footer_markers):
+    authors = [row for row in rows if row[2] == 'author']
+    addresses = rows[len(authors):]
+    if (not authors or not addresses or rows[:len(authors)] != authors
+            or not all(row[3] for row in authors)):
+        return False
+    labels = []
+    last = None
+    for rect, spans, role, label, size in addresses:
+        if role != 'address' or not authors[0][4] > size:
+            return False
+        if label:
+            if label != chr(ord('a') + len(labels)) or ',' not in _ams_line_text(spans):
+                return False
+            labels.append(label)
+        elif (last is None or not last[2] or not _ams_line_text(last[1]).endswith(',')
+              or rect.y0 - last[0].y0 > 1.9 * size or rect.width >= last[0].width):
+            return False
+        last = rect, spans, label
+    author_markers = set(''.join(row[3] for row in authors))
+    unit_markers = set(labels)
+    return (len(labels) >= 3 and not unit_markers & footer_markers
+            and (unit_markers | footer_markers) == author_markers)
+
+
+def _jcli_unindexed_author_units(rows, footer_markers):
+    authors = [i for i, row in enumerate(rows) if row[2] == 'author']
+    if len(authors) != 2 or authors[0] != 0:
+        return False
+    second = authors[1]
+    # 无单位字母标注时，两组原生姓名各自紧邻字号更小的斜体地址。
+    # 首位作者的字母只指向页脚现任单位，不能冒充正文单位的索引。
+    if not rows[0][3] or set(rows[0][3]) != footer_markers or rows[second][3]:
+        return False
+    for author, addresses in ((rows[0], rows[1:second]), (rows[second], rows[second + 1:])):
+        if (not 1 <= len(addresses) <= 2 or ',' not in _ams_line_text(addresses[0][1])
+                or any(role != 'address' or label or size >= author[4] or rect.y0 - author[0].y0 > 4 * size
+                       for rect, _, role, label, size in addresses)):
+            return False
+    return True
+
+
+def jcli_author_frontmatter(raw, page_rect):
+    """在 JCLI 原生刊物 DOI 的约束下核实独立的姓名、机构和收讫行。"""
+    native = list(_ams_native_lines(raw))
+    dois = [rect for rect, spans in native if rect.y0 > .8 * page_rect.height
+            and JCLI_PRINT_DOI.fullmatch(_ams_line_text(spans))]
+    if len(dois) != 1:
+        return {}
+    footer_markers = set()
+    for rect, spans in native:
+        if not .8 * page_rect.height < rect.y0 < dois[0].y0:
+            continue
+        first, label = next((span, text) for span, text in spans if text.strip())
+        marker = re.match(r'^([a-z])\s+Current affiliation:\s+\S', _ams_line_text(spans))
+        if (marker and label.strip() == marker[1]
+                and first['size'] < .85 * max(span['size'] for span, _ in spans)):
+            footer_markers.add(marker[1])
+
+    front = []
+    for rect, spans in _ams_centered_lines(native, page_rect):
+        if _ams_line_text(spans) == 'ABSTRACT':
+            break
+        front.append((rect, spans))
+    else:
+        return {}
+    if not front or not AMS_RECEIVED_LINE.fullmatch(_ams_line_text(front[-1][1])):
+        return {}
+    date = front[-1][0]
+    title_size = max(span['size'] for _, spans in front for span, text in spans if text.strip())
+    title_bottom = max(rect.y1 for rect, spans in front
+                       if any(text.strip() and abs(span['size'] - title_size) < .1 for span, text in spans))
+    rows = [(rect, spans, *_jcli_line_evidence(spans)) for rect, spans in front[:-1] if rect.y0 > title_bottom]
+    if (not rows or title_size < 1.15 * max(size for _, _, _, _, size in rows)
+            or not (_jcli_indexed_author_units(rows, footer_markers)
+                    or _jcli_unindexed_author_units(rows, footer_markers))):
+        return {}
+    return {**{tuple(rect): 'AMS 首页作者与单位原样保留' for rect, *_ in rows},
+            tuple(date): 'AMS 首页稿件收讫日期原样保留'}
+
+
 def preserve_line(profile: dict, page, line: dict, cover_reason: str | None, *, publication_labels=False) -> str | None:
     """期刊专属规则只作用于明确辅助信息；轴标签/正文旋转文字不因旋转被跳过。"""
     if cover_reason:
@@ -378,6 +580,12 @@ def preserve_line(profile: dict, page, line: dict, cover_reason: str | None, *, 
     box = fitz.Rect(line['bbox'])
     edge = box.x1 < 35 or box.x0 > page.rect.width-35
     marginal = box.y1 < 65 or box.y0 > page.rect.height-55
+    # 部分论文没有可独立识别的刊头，Wiley 的固定下载声明仍可由完整的
+    # 域名、DOI、权利条款及狭长的右侧原生竖排位置共同识别。
+    if (profile.get('rules_version', 1) >= 4 and tuple(line['dir']) == (0, 1)
+            and box.x0 >= page.rect.x1 - 30 and box.width <= 10
+            and box.height >= .65 * page.rect.height and WILEY_USAGE_NOTICE.fullmatch(' '.join(text.split()))):
+        return 'Wiley 下载/版权边栏原样保留'
     if family in {'asce', 'agu', 'wiley', 'pnas', 'science', 'ams'} and (edge or marginal):
         if re.search(r'downloaded|terms (?:and|&) conditions|rights reserved|personal use|unauthenticated', text, re.I):
             return f'{family} 下载/版权边栏原样保留'

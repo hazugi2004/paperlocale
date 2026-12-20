@@ -100,8 +100,36 @@ def _native_font_evidence(document, xref, cache):
     return cache[key]
 
 
+def _type1_outlines(data):
+    """读取嵌入 Type 1 的矩阵和轮廓，兼容未使用局部子程序的字体。"""
+    from fontTools import t1Lib
+    from fontTools.misc.psCharStrings import T1CharString
+
+    # 用原字体数据核对轮廓，不重写 PDF 的字体程序。FontTools 已读入
+    # Private 和 CharStrings 后才访问 Subrs，正常字体沿用其解析结果。
+    font = t1Lib.T1Font.__new__(t1Lib.T1Font)
+    font.data, font.encoding = data, 'ascii'
+    try:
+        font.parse()
+    except KeyError as error:
+        if error.args != ('Subrs',) or 'Subrs' in font['Private']:
+            raise
+        len_iv = font['Private'].get('lenIV', 4)
+        outlines = font['CharStrings']
+        for name, encoded in outlines.items():
+            decoded, _ = t1Lib.eexec.decrypt(encoded, 4330)
+            glyph = T1CharString(decoded[len_iv:], subrs=[])
+            glyph.decompile()
+            # 只有轮廓不引用 Subrs 时才接受缺省值。遇到损坏的调用须
+            # 停止，不能以系统字形、空路径或近似的字号代替原轮廓。
+            if 'callsubr' in glyph.program:
+                raise ValueError('Type 1 glyph calls a missing local subroutine (Subrs).') from error
+            outlines[name] = glyph
+    return font['FontMatrix'], font['CharStrings']
+
+
 def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
-                          allow_blank_soft_hyphen=False, allow_base14=False):
+                          allow_blank_soft_hyphen=False, allow_base14=False, to_upright=None):
     """按嵌入 Type 1/CFF/TrueType 字形轮廓核验锚点，排除相邻正文墨迹。
 
     返回每个非空字形的完整墨迹矩形，不合并上下标/标点的空白角落。
@@ -225,7 +253,15 @@ def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
     traces = {}
     continuations = {}
     for span in page.get_texttrace():
-        if tuple(span['dir']) != (1, 0):
+        if to_upright is not None:
+            # 只接受有表格归属证据的原生正交方向，规则仍在原字体局部坐标核对。
+            direction = fitz.Point(span['dir']) * to_upright - fitz.Point(0, 0) * to_upright
+            if tuple(direction) != (1, 0):
+                continue
+            span = {**span, 'chars': [(code, gid, tuple(fitz.Point(origin) * to_upright),
+                                      tuple(fitz.Rect(box) * to_upright))
+                                     for code, gid, origin, box in span['chars']]}
+        elif tuple(span['dir']) != (1, 0):
             continue
         leader = None
         for item in span['chars']:
@@ -366,13 +402,7 @@ def _source_anchor_glyphs(page, characters, cache, *, include_empty=False,
                 matrix, outlines = cff[0].FontMatrix, cff[0].CharStrings
                 names = cff[0].charset
             elif extension == 'pfa':
-                from fontTools.t1Lib import T1Font
-                # T1Font 的公共构造函数只接受路径；直接解析已提取的原字体
-                # 字节，避免临时文件，也不转换、重编码交付 PDF 的字体程序。
-                font = T1Font.__new__(T1Font)
-                font.data, font.encoding = data, 'ascii'
-                font.parse()
-                matrix, outlines = font['FontMatrix'], font['CharStrings']
+                matrix, outlines = _type1_outlines(data)
                 native = fitz.Font(fontbuffer=data)
                 # Type 1 的 CharStrings 字典次序不等于 FreeType GID 次序。
                 # 必须从同一个原程序查询每个真实 GID 的名字，不能按 Unicode
@@ -413,12 +443,14 @@ def source_anchor_ink_rectangles(page, characters, cache):
     return [g['rect'] for g in glyphs] if glyphs else None
 
 
-def source_anchor_masks(source, regions, scale=4, *, allow_blank_soft_hyphen=False):
+def source_anchor_masks(source, regions, scale=4, *, allow_blank_soft_hyphen=False,
+                        on_white=False):
     """用原嵌入字体生成固定字形的独立透明掩模，不重绘或替换交付 PDF。
 
     实际字形的矩形仍可能包住旁边正文（尤其斜体 f）。掩模沿用原 CFF
     字形程序、字体描述和字形位置，仅为单字重绑编码；原/译图像只在
     固定字形实际覆盖的像素上比较。未知编码继续走完整原字框的严格检查。
+    白底模式返回 RGB，供正文区外复核透明量化漏掉的最浅字形边缘。
     """
     import pymupdf as fitz
     from PIL import Image
@@ -446,8 +478,9 @@ def source_anchor_masks(source, regions, scale=4, *, allow_blank_soft_hyphen=Fal
             write_inline(page, {'shift': [0, 0], 'inline_anchor':
                                 {'glyphs': list(glyphs.values())}}, font_refs)
             page = scratch.reload_page(page)
-            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True)
-            masks[number] = Image.frombytes('RGBA', (pix.width, pix.height), pix.samples).getchannel('A')
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=not on_white)
+            image = Image.frombytes('RGB' if on_white else 'RGBA', (pix.width, pix.height), pix.samples)
+            masks[number] = image if on_white else image.getchannel('A')
     return masks, supported
 
 

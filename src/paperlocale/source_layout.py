@@ -24,10 +24,10 @@ from PIL import Image, ImageChops, ImageDraw
 from .contracts import DATA_FIELD_RE, FORMULA_RE, URL_RE, segment_id, scientific_literal_spans
 from .references import _reference_geometry
 from .image_geometry import visible_image_regions
-from .safe_text import writing_rectangles, fixed_text_rectangles
+from .safe_text import writing_rectangles, fixed_text_rectangles, subtract_rectangles
 from .font_geometry import line_ink, open_source_for_editing
 from .quantities import find_quantities, standalone_units
-from .source_word_boundaries import has_word_gap, protect_duration_subscripts, protect_subscript_labels, protect_terminal_unit, split_at_word_gaps, wrapped_binomial_tails
+from .source_word_boundaries import has_word_gap, protect_duration_subscripts, protect_greek_variable_subscripts, protect_subscript_labels, protect_terminal_unit, split_at_word_gaps, wrapped_binomial_tails
 from .journals import JOURNAL_RULES_VERSION
 
 CITATION = re.compile(r'\[\s*\d+(?:\s*[,;–−-]\s*\d+)*\s*\]|'
@@ -105,6 +105,54 @@ def _bold(span, *, paragraph=False):
     """出版社子集字体有时遗漏 PDF 粗体 flag，但保留明确的字重名称。"""
     suffix = r'(?:\+[A-Za-z0-9]+)?' if paragraph else ''
     return bool(span['flags'] & 16 or re.search(r'(?:[.-]B|Bold(?:Italic|Oblique)?)'+suffix+'$', span['font']))
+
+
+# 断点版本 1 只接纳已核验的完整词。翻译合同的词表后续可以独立扩充。
+_RUN_IN_HEADING_WORDS_V1 = frozenset({'SPECIFICATIONS'})
+
+
+def _split_wrapped_run_in_heading(native):
+    """把原生块起始的断词标题和同行正文拆开，保留各行的原文字框。"""
+    lines = native.get('lines', [])
+    if len(lines) < 2:
+        return [native]
+    first, continuation = lines[:2]
+    if (tuple(first['dir']) != (1, 0) or tuple(continuation['dir']) != (1, 0)
+            or len(first['spans']) != 1 or len(continuation['spans']) < 2):
+        return [native]
+    opening, = first['spans']
+    ending, *body = continuation['spans']
+    title = ''.join(c['c'] for c in opening['chars']).strip()
+    suffix = ''.join(c['c'] for c in ending['chars']).strip()
+    prose = ''.join(c['c'] for c in body[0]['chars'])
+    left = re.fullmatch(r'(?:[A-Z]+\s+){2,}([A-Z]{3,})-', title)
+    right = re.fullmatch(r'([A-Z]{3,})\.', suffix)
+    if (not left or not right or left[1] + right[1] not in _RUN_IN_HEADING_WORDS_V1
+            or not re.match(r'^\s+[A-Z][a-z]+\s', prose)):
+        return [native]
+    size = opening['size']
+    if (not _bold(opening, paragraph=True) or not _bold(ending, paragraph=True)
+            or _bold(body[0], paragraph=True) or opening['font'] != ending['font']
+            or abs(size - ending['size']) >= .1 or abs(size - body[0]['size']) >= .25
+            or abs(ending['origin'][0] - opening['origin'][0]) >= .25 * size
+            or not .8 * size <= ending['origin'][1] - opening['origin'][1] <= 1.6 * size
+            or abs(ending['origin'][1] - body[0]['origin'][1]) >= .1
+            or not -.05 * size <= body[0]['bbox'][0] - ending['bbox'][2] < .5 * size):
+        return [native]
+    # 第一行原生短横留在字形记录中。词表只校验标题续词是否成立；
+    # 缩写、运算符和其他未明确断词的词没有这项证据，继续走原路径。
+    title_lines = [{**first, '_heading_wrap': True},
+                   {**continuation, 'spans': [ending], 'bbox': list(ending['bbox']),
+                    '_heading_wrap': True}]
+    body_box = fitz.Rect(body[0]['bbox'])
+    for span in body[1:]:
+        body_box |= fitz.Rect(span['bbox'])
+    body_lines = [{**continuation, 'spans': body, 'bbox': list(body_box)}, *lines[2:]]
+    body_bounds = fitz.Rect(body_box)
+    for line in lines[2:]:
+        body_bounds |= fitz.Rect(line['bbox'])
+    return [{**native, 'lines': title_lines, 'bbox': list(fitz.Rect(first['bbox']) | fitz.Rect(ending['bbox']))},
+            {**native, 'lines': body_lines, 'bbox': list(body_bounds)}]
 
 
 def _superscript(span, line, *, paragraph=False):
@@ -242,6 +290,51 @@ def _join_stacked_scripts(previous, following, *, compound=False, qualified_uppe
         if compound:
             char['_stack_script'] = True
     return True
+
+
+def _join_scripted_prose_blocks(blocks, protected):
+    """按基字、抬高的字母及其后同基线正文接回被拆开的原生行。"""
+    merged = []
+    for block in blocks:
+        previous = merged[-1] if merged else {}
+        left_lines, right_lines = previous.get('lines'), block.get('lines')
+        if (not left_lines or not right_lines
+                or '_definition_row' in previous or '_definition_row' in block):
+            merged.append(block)
+            continue
+        left, right = left_lines[-1], right_lines[0]
+        if (tuple(left['dir']) != (1, 0) or tuple(right['dir']) != (1, 0)
+                or left.get('_heading_wrap') or right.get('_heading_wrap')
+                or len(left['spans']) < 2 or len(right['spans']) < 2):
+            merged.append(block)
+            continue
+        prose, base = left['spans'][-2:]
+        script, continuation = right['spans'][:2]
+        size, baseline = prose['size'], prose['origin'][1]
+        before, after = (''.join(c['c'] for c in s['chars']) for s in (prose, continuation))
+        bounds = fitz.Rect(left['bbox']) | fitz.Rect(right['bbox'])
+        # 同一原文字体、字距、字号及普通字基线均须吻合。分开的列、表格、
+        # 数字引文或小字号标签不具有这组证据。
+        if (not re.search(r'[A-Za-z]{3,}', before) or not re.match(r'^\s+[A-Za-z]{2,}\b', after)
+                or prose['font'] != continuation['font']
+                or any(s['flags'] & 2 or _bold(s, paragraph=True) for s in (prose, continuation))
+                or not all(s['flags'] & 2 and len(s['chars']) == 1 and re.fullmatch(
+                    r'[A-Za-z]', s['chars'][0]['c']) for s in (base, script))
+                or not .45 * size <= script['size'] <= .8 * size
+                or not .18 * size <= baseline - script['origin'][1] <= .65 * size
+                or any(abs(s['size'] - size) > .025 * size or abs(s['origin'][1] - baseline) > .05 * size
+                       for s in (base, continuation))
+                or any(abs(b['bbox'][0] - a['bbox'][2]) > .08 * size
+                       for a, b in ((base, script), (script, continuation)))
+                or any(bounds.intersects(r['rect']) for r in protected)):
+            merged.append(block)
+            continue
+        # 只重接自然读序，不改变任何源字形。后续 _parts 将基字和上标
+        # 一起绑定为原生锚点，原有自然段规则继续识别下一段。
+        line = {**left, 'bbox': list(bounds), 'spans': left['spans'] + right['spans']}
+        merged[-1] = {**previous, 'bbox': list(fitz.Rect(previous['bbox']) | fitz.Rect(block['bbox'])),
+                      'lines': [*left_lines[:-1], line, *right_lines[1:]], '_scripted_prose': True}
+    return merged
 
 
 def _protect_signed_scripts(chars, text):
@@ -399,6 +492,18 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
         if not chars:
             continue
         text = ''.join(c['c'] for c in chars)
+        if block.get('_scripted_prose'):
+            # 已核证的变量说明段中，增量号会与普通正体拼在同一跨度；
+            # 单个粗体大写字又可能是原数学矢量。只保留紧贴斜体的运算
+            # 符及紧随定义谓词的矢量，不把自然语言一并设为固定字形。
+            for match in re.finditer(r'(?<![A-Za-z])[∆∇][A-Za-z](?![A-Za-z])', text):
+                operator, variable = chars[match.start():match.end()]
+                if variable['italic'] and abs(variable['bbox'][0] - operator['bbox'][2]) <= .08 * variable['size']:
+                    operator['fixed'] = variable['fixed'] = True
+            for match in re.finditer(r'(?<![A-Za-z])([A-Z])\s+(?:is|are)\b', text):
+                variable = chars[match.start()]
+                if variable['bold'] and not variable['superscript']:
+                    variable['fixed'] = True
         if script_geometry >= 5:
             _protect_signed_scripts(chars, text)
         # 行内变量未必使用数学字体：真实论文的 β 带帽、R_n、T_d 分布在
@@ -641,6 +746,8 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
             bases = [c['origin'][1] for c in chars
                      if c['size'] >= .95*normal_size and c['c'].isalnum()]
             baseline = median(bases) if bases else None
+            if script_geometry >= 12:
+                protect_greek_variable_subscripts(chars, text)
             if script_geometry >= 6:
                 protect_subscript_labels(chars, text, normal_size, baseline)
             for index in range(1, len(chars)-1):
@@ -666,16 +773,21 @@ def _parts(block: dict, page_number: int, links: list, *, paragraph=False, greek
         for char in chars:
             if char['url_evidence']:
                 char['fixed'] = True
+            if char.get('_wide_hat_base'):
+                char['fixed'] = True
             if (not runs or runs[-1][0]['fixed'] != char['fixed'] or runs[-1][0]['bold'] != char['bold']
                     or runs[-1][0]['url_evidence'] != char['url_evidence']):
                 runs.append([])
             runs[-1].append(char)
         for run in runs:
-            value = ''.join(c['c'] for c in run)
+            value = ''.join(c['c'] + c.get('_wide_hat_suffix', '') for c in run)
             if not value.strip():
                 continue
             source_chars, marks = [], []
             for char in run:
+                if wide_hat := char.get('_wide_hat_prefix'):
+                    marks.append({'bbox': wide_hat['rect']})
+                    source_chars.append(wide_hat)
                 if mark := char.get('native_prefix'):
                     marks.append(mark)
                     source_chars.append({'text': mark['native_text'], 'rect': list(mark['bbox']),
@@ -833,7 +945,7 @@ MAIN_HEADING = re.compile(
     r"[.:]?$", re.I)
 
 
-def _preserve_front_matter(blocks: list[dict], *, paragraph=False, first_page=1, middle_dot_names=False, asce_credentials=False, spaced_names=False, pipe_names=False, accented_names=False, surname_particles=False) -> None:
+def _preserve_front_matter(blocks: list[dict], *, paragraph=False, first_page=1, middle_dot_names=False, asce_credentials=False, spaced_names=False, pipe_names=False, accented_names=False, surname_particles=False, centered_affiliations=False) -> None:
     """保护显著大号主标题下、摘要/长正文之前的作者与机构。
 
     短作者名单不一定带多个逗号，不能仅依赖人数。这里联合字号、页面位置
@@ -848,12 +960,14 @@ def _preserve_front_matter(blocks: list[dict], *, paragraph=False, first_page=1,
     if size(title) < median(size(b) for b in first) + 1:
         return
     lower = max(b['rect'][3] for b in first if abs(size(b) - size(title)) < .5)
+    upper = float('inf')
     for block in sorted(first, key=lambda b: b['rect'][1]):
         if block['rect'][1] < lower:
             continue
         value = block['text']
         if (MAIN_HEADING.fullmatch(value) or paragraph and re.match(r'^(?:Abstract|Introduction)\b', value, re.I)
                 or not paragraph and len(value.split()) >= 25):
+            upper = block['rect'][1]
             break
         # 数字、星号、匕首是常见机构/通讯上标。必须仍有两个姓名词，
         # 并限定于标题和首个正文段之间，避免吞掉正文的小标题或实体名。
@@ -896,14 +1010,180 @@ def _preserve_front_matter(blocks: list[dict], *, paragraph=False, first_page=1,
         affiliation = re.search(r"\b(?:university|institute|department|laboratory|school of|"
                                 r"faculty of|hospital|college|e-mail|email)\b|\S+@\S+", value, re.I)
         if paragraph and len(value.split()) >= 25 and not (is_name and len(names) > 1 or affiliation):
+            upper = block['rect'][1]
             break
         if is_name or affiliation:
             block['kind'] = 'preserve'
+    if paragraph and centered_affiliations:
+        _preserve_centered_affiliations(blocks, title, lower, upper)
+
+
+def _preserve_centered_affiliations(blocks, title, lower, upper):
+    """从已保护的居中作者单位行，核对同一首页、同一版式的交替单位行。"""
+    center = title['page_width'] / 2
+
+    def centered(rect, size):
+        return abs((rect[0] + rect[2]) / 2 - center) <= .35 * size
+
+    def line_size(block):
+        return max(p['size'] for p in block['parts'])
+
+    def baseline(block):
+        size = line_size(block)
+        return median(p['baseline'] for p in block['parts'] if p['size'] >= .85 * size)
+
+    if not centered(title['rect'], line_size(title)):
+        return
+    page = [b for b in blocks if b['page'] == title['page'] and b['parts']
+            and lower <= b['rect'][1] < upper]
+    dates = [b['rect'][1] for b in page if re.match(r'^\(?\s*Manuscript (?:received|accepted)\b', b['text'], re.I)]
+    before_dates = min(dates, default=upper)
+    physical_rows = []
+    for block in sorted((b for b in page if b['rect'][1] < before_dates), key=baseline):
+        # 作者名单可按上标分为多个原生块。只合计同一正文基线的已保护粗体。
+        if physical_rows and abs(baseline(block) - baseline(physical_rows[-1][0])) < .25:
+            physical_rows[-1].append(block)
+        else:
+            physical_rows.append([block])
+
+    pairs = []
+    for previous, current in zip(physical_rows, physical_rows[1:]):
+        if len(current) != 1:
+            continue
+        institution, = current
+        value = institution['text']
+        size = line_size(institution)
+        if (institution['kind'] not in {'body', 'preserve'} or not institution['italic']
+                or not centered(institution['rect'], size) or value.count(',') < 2
+                or not re.search(r'\b(?:university|institute|department|laboratory|college|cent(?:er|re)|agency)\b', value, re.I)
+                or any(abs(p['baseline'] - baseline(institution)) > .25 for p in institution['parts'])):
+            continue
+        authors = [b for b in previous if b['kind'] == 'preserve' and not b['italic']
+                   and all(p['bold'] for p in b['parts'])]
+        if not authors or not re.search(r'\b[A-Z]{2,}\b', ' '.join(b['text'] for b in authors)):
+            continue
+        author_size = line_size(authors[0])
+        extent = fitz.Rect(authors[0]['rect'])
+        for author in authors[1:]:
+            extent |= fitz.Rect(author['rect'])
+        gap = baseline(institution) - baseline(authors[0])
+        if centered(extent, author_size) and size < author_size and size <= gap <= 3 * size:
+            pairs.append((institution, size, gap))
+    # 至少两对机构与作者已被既有规则保护。只补齐字号、行距相符的
+    # 同版式条目，不把居中小标题或摘要中的机构名称改为保护内容。
+    witnesses = [(size, gap) for b, size, gap in pairs if b['kind'] == 'preserve']
+    if len(witnesses) >= 2:
+        for block, size, gap in pairs:
+            if block['kind'] == 'body' and any(abs(size - s) <= .05 and abs(gap - g) <= .35
+                                              for s, g in witnesses):
+                block['kind'] = 'preserve'
+
+
+def _preserve_copernicus_numbered_affiliations(blocks, first_page):
+    """回查已保留作者的原生编号，仅补保护摘要前连续居中的单位行。"""
+    page = sorted((b for b in blocks if b['page'] == first_page and b['parts']
+                   and b['kind'] in {'body', 'preserve'}), key=lambda b: b['rect'][1])
+    abstract = next((i for i, b in enumerate(page) if b['kind'] == 'body'
+                     and re.match(r'^Abstract(?:[.:]|$)', b['text'], re.I)), 0)
+    contacts = [i for i, b in enumerate(page[:abstract])
+                if re.match(r'^Correspondence:\s+.*\b[^\s@]+@[^\s@]+\.[A-Za-z]{2,}\b', b['text'], re.I)]
+    if len(contacts) != 1:
+        return
+    contact, = contacts
+
+    def centered(block, size):
+        x0, _, x1, _ = block['rect']
+        return abs(x0 + x1 - block['page_width']) <= 2 * size
+
+    affiliations = []
+    below = page[contact]
+    for block in reversed(page[:contact]):
+        # 单位编号须是行首小字号上标，与同一源行的首个字母相邻。仅出现
+        # 邮编、地址数字、年份或正文枚举时，不可由文本前缀推断为单位。
+        match = re.match(r'^([1-9][0-9]*)\s*[A-Za-z]', block['text'])
+        if not match or ',' not in block['text'] or not re.search(
+            r'\b(?:university|institute|department|laborator(?:y|ies)|faculty|school|'
+            r'cent(?:er|re)|college|agency|observatory)\b', block['text'], re.I
+        ):
+            break
+        label = match[1]
+        chars = [c for part in block['parts'] for c in part['chars'] if c['text'].strip()]
+        if len(chars) <= len(label):
+            break
+        digits, letter = chars[:len(label)], chars[len(label)]
+        size = fitz.Rect(letter['rect']).height
+        if (''.join(c['text'] for c in digits) != label or not letter['text'].isalpha() or
+                not all(.08 * size < letter['origin'][1] - c['origin'][1] <= .65 * size
+                        and fitz.Rect(c['rect']).height < .85 * size for c in digits) or
+                not 0 <= letter['origin'][0] - digits[-1]['origin'][0] <= size or
+                not centered(block, size) or below['rect'][1] - block['rect'][3] > 1.5 * size):
+            break
+        affiliations.append((int(label), block))
+        below = block
+    affiliations.reverse()
+    if (len(affiliations) < 2 or affiliations[0][1]['kind'] != 'preserve' or
+            [index for index, _ in affiliations] != list(range(1, len(affiliations) + 1))):
+        return
+
+    markers = set()
+    for author in reversed(page[:contact - len(affiliations)]):
+        # 姓名已经通过首页通用识别。仅从字号和基线都吻合的原生固定片段
+        # 读取编号，要求姓名中的编号集合与相邻单位顺序完整对应。
+        size = max(p['size'] for p in author['parts'])
+        names = [p for p in author['parts'] if p['bold'] and p['size'] >= .95 * size
+                 and re.search(r'[A-Za-z]', p['text'])]
+        if (author['kind'] != 'preserve' or not names or not centered(author, size) or
+                below['rect'][1] - author['rect'][3] > 1.5 * size):
+            break
+        identified = {int(label) for p in author['parts']
+                      if p['fixed'] and p['size'] < .85 * size
+                      and re.fullmatch(r'[1-9][0-9]*(?:\s*,\s*[1-9][0-9]*)*', p['text'].strip())
+                      and any(.08 * size < name['baseline'] - p['baseline'] <= .65 * size for name in names)
+                      for label in re.findall(r'[0-9]+', p['text'])}
+        if not identified:
+            break
+        markers.update(identified)
+        below = author
+    if markers == {index for index, _ in affiliations}:
+        for _, block in affiliations:
+            if block['kind'] == 'body':
+                block.update(kind='preserve', preserve_reason='Copernicus 首页带编号的作者单位原样保留')
+
+
+def _first_page_affiliation_ids(blocks, first_page):
+    """仅把对齐的单位与通讯作者栏视为首页局部出版信息。"""
+    page = [b for b in blocks if b['page'] == first_page and b['parts']
+            and b['kind'] in {'body', 'preserve'}]
+    for head in page:
+        if not (re.match(r'^AFFILIATIONS?\s*:', head['text']) and head['parts'][0]['bold']):
+            continue
+        left, top = head['rect'][:2]
+        size = head['parts'][0]['size']
+        column = sorted((b for b in page if b['rect'][1] >= top
+                         and abs(b['rect'][0] - left) <= .5 * size
+                         and b['rect'][2] - left < .48 * head['page_width']),
+                        key=lambda b: b['rect'][1])
+        if not column or column[0] is not head:
+            continue
+        for index, (last, block) in enumerate(zip(column, column[1:]), 1):
+            if (block['rect'][1] - last['rect'][3] > 1.5 * size
+                    or max(p['size'] for p in block['parts']) > 1.1 * size):
+                break
+            if re.match(r'^CORRESPONDING AUTHOR\s*:', block['text']) and block['parts'][0]['bold']:
+                # 通讯作者须有联系地址，单位须有机构词。只保护两标签间的
+                # 同栏连续小字；后文中的书目及文末单位仍用辅助章节规则。
+                affiliations = ' '.join(b['text'] for b in column[:index])
+                if (re.search(r'\b(?:University|Institute|Department|Laborator(?:y|ies)|'
+                              r'Cent(?:er|re)|College|School|Agency)\b', affiliations, re.I)
+                        and re.search(r'\b[^\s@]+@[^\s@]+\.[A-Za-z]{2,}\b', block['text'])):
+                    return {b['id'] for b in column[:index + 1]}
+                break
+    return set()
 
 
 def _preserve_auxiliary_sections(blocks: list[dict], *, paragraph=False,
                                  visual_boundaries=False, frontiers_sidebar_page=None,
-                                 royal_society=False) -> None:
+                                 royal_society=False, local_affiliations=frozenset()) -> None:
     """原位设置辅助文本分类；小标题与跨页后续内容都不发给翻译器。
 
     输入为已按阅读顺序排列的源块。依赖明确章节名称，不根据一般正文中
@@ -932,6 +1212,10 @@ def _preserve_auxiliary_sections(blocks: list[dict], *, paragraph=False,
     reference_top = {b['page']: b['rect'][1] for b in blocks if royal_society
                      and b['kind'] == 'reference' and re.fullmatch(r'References\.?', b['text'], re.I)}
     for block in blocks:
+        if block.get('id') in local_affiliations:
+            block['kind'] = 'preserve'
+            block['preserve_reason'] = '首页作者单位与通讯作者信息原样保留'
+            continue
         if (sidebar_right is not None and block['page'] == frontiers_sidebar_page
                 and block['rect'][2] <= sidebar_right):
             # Frontiers' narrow publication sidebar is geometrically separate
@@ -1448,6 +1732,8 @@ def _preserve_vector_fractions(source, blocks, *, include_label=False, glyph_str
     字形、相同横向范围共同提供证据；普通下划线和表格线不满足此条件。
     不猜测分式含义，不重画横线，分子分母和源路径继续接受保护区核验。
     """
+    from itertools import groupby
+
     def slice_part(part, start, end):
         chars = part['chars'][start:end]
         bounds = fitz.Rect(chars[0]['rect'])
@@ -1455,6 +1741,56 @@ def _preserve_vector_fractions(source, blocks, *, include_label=False, glyph_str
             bounds |= fitz.Rect(char['rect'])
         return {**part, 'chars': chars, 'text': ''.join(c['text'] for c in chars),
                 'rect': list(bounds)}
+
+    def detach_indexed_fraction(page_number, drawing, entries):
+        from .source_fractions import indexed_fraction_members
+
+        rule = drawing['rect']
+        members = indexed_fraction_members([e for e in entries
+                                            if e[0]['kind'] in {'body', 'caption'}
+                                            and e[1] in e[0]['parts']], rule)
+        if not members:
+            return None
+        # 小字号分母的末尾可能被 MuPDF 与邻近正常字号正文拼成同一个
+        # run。按已确认字形逐段拆分，保留正文及其实际基线。
+        selected = {id(e[2]) for e in members}
+        touched = {id(e[0]): e[0] for e in members}.values()
+        for block in touched:
+            residue = [part for part in block['parts']
+                       if any(id(c) not in selected and c['text'].strip() for c in part['chars'])]
+            # 拆分后不能把仅存的固定片段留在正文类别，否则分组无法覆盖。
+            if residue and all(p['fixed'] for p in residue):
+                return None
+        parts = []
+        for block in touched:
+            remaining = []
+            for part in block['parts']:
+                if not any(id(c) in selected for c in part['chars']):
+                    remaining.append(part)
+                    continue
+                runs = groupby(enumerate(part['chars']), key=lambda item: id(item[1]) in selected)
+                for fixed, group in runs:
+                    indices = [index for index, _ in group]
+                    piece = slice_part(part, indices[0], indices[-1]+1)
+                    if fixed:
+                        parts.append({**piece, 'fixed': True})
+                    elif piece['text'].strip():
+                        remaining.append(piece)
+            block['parts'] = remaining
+            block['text'] = _plain(' '.join(p['text'] for p in remaining))
+            if remaining:
+                bounds = fitz.Rect(remaining[0]['rect'])
+                for part in remaining[1:]:
+                    bounds |= fitz.Rect(part['rect'])
+                block['rect'] = list(bounds)
+        half = drawing['width']/2
+        bounds = fitz.Rect(rule.x0, rule.y0-half, rule.x1, rule.y1+half)
+        for part in parts:
+            bounds |= fitz.Rect(part['rect'])
+        value = _plain(' '.join(p['text'] for p in parts))
+        return {**members[0][0], 'id': segment_id(json.dumps([page_number, list(bounds), value])),
+                'kind': 'formula', 'rect': list(bounds), 'text': value, 'parts': parts,
+                'native_indexed_fraction': True}
 
     detached = []
     glyph_cache = {}
@@ -1471,14 +1807,22 @@ def _preserve_vector_fractions(source, blocks, *, include_label=False, glyph_str
                         glyphs = _source_anchor_glyphs(page, chars, glyph_cache)
                         if glyphs and len(glyphs) == len(chars):
                             entries.extend((block, part, c, fitz.Rect(g['rect']), g['size']) for c, g in zip(chars, glyphs))
+            drawings = [d for d in page.get_drawings()
+                        if d['type'] == 's' and len(d['items']) == 1 and d['items'][0][0] == 'l'
+                        and d['rect'].height <= .01 and 5 < d['rect'].width < 100 and d['width'] <= 1]
+            if native_inline_math >= 7 and include_label:
+                remaining_drawings = []
+                for drawing in drawings:
+                    fraction = detach_indexed_fraction(number, drawing, entries)
+                    if fraction:
+                        detached.append(fraction)
+                    else:
+                        remaining_drawings.append(drawing)
+                drawings = remaining_drawings
             candidates = [(b, p) for b in blocks if b['page'] == number
                           and b['kind'] in {'body', 'caption'} for p in b['parts'] if p['fixed']]
-            for drawing in page.get_drawings():
+            for drawing in drawings:
                 r = fitz.Rect(drawing['rect'])
-                if (drawing['type'] != 's' or len(drawing['items']) != 1
-                        or drawing['items'][0][0] != 'l' or r.height > .01
-                        or not 5 < r.width < 100 or drawing['width'] > 1):
-                    continue
                 if native_inline_math and _short_overbar(entries, drawing, scripted_functions=native_inline_math >= 6):
                     # A proven overbar is not a fraction with a chemical script
                     # on the preceding prose line. Its complete label is bound
@@ -1639,6 +1983,258 @@ def _detach_formula_openers(blocks):
     blocks.extend(detached)
 
 
+def _split_table_title_label(lines):
+    """确认同一原生文字块中紧邻的表号和独立斜体题名。"""
+    if len(lines) != 2 or any(tuple(line['dir']) != (1, 0) for line in lines):
+        return None
+    label, title = lines
+    label_spans, title_spans = [
+        [span for span in line['spans'] if any(c['c'].strip() for c in span['chars'])]
+        for line in lines
+    ]
+    label_chars = [c for span in label_spans for c in span['chars'] if c['c'].strip()]
+    value = _plain(''.join(c['c'] for span in label_spans for c in span['chars']))
+    if (not re.fullmatch(r'Table\s+\d+[.:]?', value, re.I)
+            or not all(_bold(span, paragraph=True) for span in label_spans)
+            or not title_spans or not all(span['flags'] & fitz.TEXT_FONT_ITALIC
+                                          or re.fullmatch(r'AdvOT[^.]+\.I(?:\+[A-Za-z0-9]+)?', span['font'])
+                                          for span in title_spans)):
+        return None
+    return fitz.Rect(_rect_union(label_chars))
+
+
+def _recover_table_titles(page, raw, boxes, page_regions, *, split_titles=False):
+    """仅从粗表框扣除视觉检测和原生文字共同确认的独立表题窗口。"""
+    captions = [fitz.Rect(r['rect']) for r in page_regions if r['kind'] == 'table_caption']
+    if not captions:
+        return boxes, set()
+    tables = [fitz.Rect(b['rect']) for b in boxes if b['kind'] == 'table']
+    lines = [line for native in raw for line in native.get('lines', [])]
+    holes = []
+    split_title_lines = set()
+    for native in raw:
+        native_lines = native.get('lines', [])
+        label = _split_table_title_label(native_lines) if split_titles else None
+        if label is None and len(native_lines) != 1:
+            continue
+        line = native_lines[-1]
+        chars = [c for s in line['spans'] for c in s['chars']]
+        value = _plain(''.join(c['c'] for c in chars))
+        if (tuple(line['dir']) != (1, 0)
+                or (label is None and not re.match(r'^Table\s+\d+\s*[.:]\s+\w', value, re.I))
+                or (label is not None and len(re.findall(r'[A-Za-z]{2,}', value)) < 2)):
+            continue
+        rect = fitz.Rect(_rect_union([c for c in chars if c['c'].strip()]))
+        area = rect.get_area()
+        title_tables = [r for r in tables if 0 <= rect.y0 - r.y0 <= rect.height
+                        and (rect & r).get_area() >= .8 * area]
+        if not (area and title_tables and any(
+                (rect & r).get_area() >= .8 * area
+                and (label is None or (label & r).get_area() >= .8 * label.get_area()) for r in captions)):
+            continue
+        if label is not None:
+            # 两行同起点且间隔小。原生实心横线须在题名墨迹下方并横跨表头，
+            # 才能证明这是被粗表框吞入的外部题名，表内行名仍留在保护区。
+            if (len(title_tables) != 1 or abs(label.x0 - rect.x0) > .5
+                    or not 0 <= rect.y0 - label.y1 <= .5 * rect.height
+                    or title_tables[0].y0 < label.y1):
+                continue
+            table = title_tables[0]
+            if not any(d['type'] == 'f' and d['fill_opacity'] == 1 and d['fill'] and max(d['fill']) < .5
+                       and len(d['items']) == 1 and d['items'][0][0] == 're'
+                       and 0 < d['rect'].height <= 1 and .5 < d['rect'].y0 - rect.y1 <= rect.height
+                       and d['rect'].x0 <= rect.x0 and d['rect'].x1 >= rect.x1
+                       and d['rect'].width >= .8 * table.width for d in page.get_drawings()):
+                continue
+        # 排字时会在障碍物周围补半点间距。只在无其他字框/保护对象的
+        # 独立标题带留出这半点，表体、分隔线和底色仍按原页校验。
+        hole = rect + (-.5, -.5, .5, .5)
+        if (any(other is not line and hole.intersects(fitz.Rect(other['bbox'])) for other in lines)
+                or any(b['kind'] not in {'caption', 'table'} and hole.intersects(fitz.Rect(b['rect']))
+                       for b in boxes)):
+            continue
+        holes.append(hole)
+        if label is not None:
+            split_title_lines.add(tuple(line['bbox']))
+    if not holes:
+        return boxes, split_title_lines
+    return [piece for box in boxes for piece in (
+        [{**box, 'rect': list(r)} for r in subtract_rectangles(box['rect'], holes)]
+        if box['kind'] == 'table' else [box])], split_title_lines
+
+
+def _recover_figure_caption_continuations(page, raw, boxes, preceding_blocks, preceding_regions):
+    """从误判的页脚框恢复前页明确图号的跨页说明。"""
+    from .caption_labels import caption_body, source_caption_label
+
+    footers = [fitz.Rect(b['rect']) for b in boxes if b['kind'] == 'header-footer']
+    if not footers:
+        return boxes
+
+    def figure_label(text):
+        label = source_caption_label(text)
+        if label is not None and label.kind == '图' and re.fullmatch(r'\s*[.：:|]\s*', caption_body(text)[0]):
+            return label
+        return None
+
+    previous_figures = [fitz.Rect(r['rect']) for r in preceding_regions if r['kind'] == 'figure']
+    labels = set()
+    for block in preceding_blocks:
+        if block['kind'] != 'caption':
+            continue
+        label = figure_label(block['text'])
+        if label is None:
+            continue
+        rect = fitz.Rect(block['rect'])
+        if any(f.x0 <= rect.x0 and rect.x1 <= f.x1
+               and 0 <= rect.y0 - f.y1 <= 3 * rect.height for f in previous_figures):
+            labels.add(label)
+    if not labels:
+        return boxes
+
+    holes = []
+    for block in raw:
+        lines = block.get('lines', [])
+        if len(lines) < 2 or any(tuple(line['dir']) != (1, 0) for line in lines):
+            continue
+        spans = [s for s in lines[0]['spans'] if any(c['c'].strip() for c in s['chars'])]
+        if len(spans) < 2 or not _bold(spans[0], paragraph=True):
+            continue
+        label = figure_label(''.join(c['c'] for c in spans[0]['chars']))
+        if label not in labels:
+            continue
+        rect = fitz.Rect(block['bbox'])
+        hole = rect + (-.5, -.5, .5, .5)
+        # 图号、前页图形和原生图注段都要一致。只扣掉图注及排字所需的
+        # 半点间距，页眉页脚、页侧出版声明和任何相邻图形仍原样保护。
+        if (rect.y0 < 65 or rect.y1 > page.rect.y1 - 30
+                or not any(f.contains(rect) for f in footers)
+                or any(other is not block and other.get('lines') and hole.intersects(fitz.Rect(other['bbox']))
+                       for other in raw)
+                or any(b['kind'] != 'header-footer' and hole.intersects(fitz.Rect(b['rect'])) for b in boxes)):
+            continue
+        holes.append(hole)
+    if not holes:
+        return boxes
+    return [piece for box in boxes for piece in (
+        [{**box, 'rect': list(r)} for r in subtract_rectangles(box['rect'], holes)]
+        if box['kind'] == 'header-footer' else [box])]
+
+
+def _trim_raster_figure_captions(page, raw, page_regions, images):
+    """在原位图下方、原生图题明确的无图形尾带内，修正粗略的视觉图框。"""
+    captions = [fitz.Rect(r['rect']) for r in page_regions if r['kind'] == 'figure_caption']
+    figures = [fitz.Rect(r['rect']) & page.rect for r in page_regions if r['kind'] == 'figure']
+    if not captions or not figures or not images:
+        return {}
+    raster = [fitz.Rect(r['rect']) for r in images]
+    lines = []
+    for block in raw:
+        for line in block.get('lines', []):
+            chars = [c for span in line['spans'] for c in span['chars'] if c['c'].strip()]
+            if chars:
+                lines.append((fitz.Rect(_rect_union(chars)), line))
+
+    def in_caption(rect, line):
+        return (tuple(line['dir']) == (1, 0) and rect.get_area() > 0
+                and any((rect & caption).get_area() >= .8 * rect.get_area() for caption in captions))
+
+    headings = []
+    for rect, line in lines:
+        if in_caption(rect, line):
+            value = _plain(''.join(c['c'] for span in line['spans'] for c in span['chars']))
+            if (APPENDIX_CAPTION.match(value)
+                    and re.match(r'^(?:(?:Extended Data|Supplementary)\s+)?Fig', value, re.I)):
+                headings.append(rect)
+    if not headings:
+        return {}
+
+    # 使用实际涂绘范围，细分隔线、矢量面板和第二个位图即使非文字也会阻止裁减。
+    artwork = [fitz.Rect(bounds) for kind, bounds in page.get_bboxlog()
+               if kind in {'fill-image', 'fill-path', 'stroke-path', 'fill-shade'}]
+    trimmed = {}
+    for figure in figures:
+        matches = [head for head in headings if (head & figure).get_area() >= .8 * head.get_area()]
+        if len(matches) != 1:
+            continue
+        head = matches[0]
+        # 图题紧贴足以解释粗图框宽度的源位图；上方的图中文字和位图仍受保护。
+        if not any(figure.contains(image) and image.width >= .8 * figure.width
+                   and .5 <= head.y0 - image.y1 <= head.height for image in raster):
+            continue
+        tail = fitz.Rect(figure.x0, head.y0 - .5, figure.x1, figure.y1)
+        if (any(tail.intersects(rect) for rect in artwork)
+                or any(tail.intersects(rect) and not in_caption(rect, line) for rect, line in lines)):
+            continue
+        trimmed[tuple(figure)] = [figure.x0, figure.y0, figure.x1, tail.y0]
+    return trimmed
+
+
+def _native_drop_caps(page, raw, page_regions, paint, font_cache):
+    """定位独立大写字与环绕小字的原生段，记录单独的墨迹删除范围。"""
+    prose = [fitz.Rect(r['rect']) for r in page_regions if r['kind'] == 'plain text']
+    if not prose:
+        return {}
+    from .font_geometry import source_anchor_ink_rectangles
+
+    matches = {}
+    for native in raw:
+        lines = native.get('lines', [])
+        if len(lines) != 1 or tuple(lines[0]['dir']) != (1, 0):
+            continue
+        spans = lines[0]['spans']
+        if len(spans) != 1 or len(spans[0]['chars']) != 1:
+            continue
+        span = spans[0]
+        char = span['chars'][0]
+        letter, (x, baseline) = char['c'], char['origin']
+        if not re.fullmatch(r'[A-Z]', letter) or all(paint.get(
+                (ord(letter), round(x, 3), round(baseline, 3)), [True])):
+            continue
+        a = fitz.Rect(char['bbox'])
+        if span['size'] < 20:
+            continue
+        source_char = {'text': letter, 'origin': list(char['origin']), 'rect': list(a)}
+        ink = source_anchor_ink_rectangles(page, [source_char], font_cache)
+        if not ink or ink[0].is_empty:
+            continue
+        r = ink[0]
+        for target in raw:
+            rows = target.get('lines', [])
+            if len(rows) < 3 or any(tuple(line['dir']) != (1, 0) for line in rows[:3]):
+                continue
+            first = rows[0]
+            first_value = ''.join(c['c'] for s in first['spans'] for c in s['chars'])
+            size = median(s['size'] for s in first['spans'])
+            b = fitz.Rect(first['bbox'])
+            if not (re.match(r'^[a-z]{2,}\s+\w', first_value)
+                    and span['size'] >= 2.5 * size and 0 <= b.x0 - r.x1 < size
+                    and abs(r.y0 - b.y0) < .6 * size
+                    and any(rect.contains(r) and (rect & b).get_area() >= .8 * b.get_area()
+                            for rect in prose)):
+                continue
+            # 首字下沉排版的续行先绕字，基线与大字底端齐平，之后回到
+            # 左栏，且该行的完整字框在首字墨迹下方。不能凭单行邻近接公式。
+            wrapped = 0
+            for row in rows:
+                if abs(row['bbox'][0] - b.x0) > .25 * size or row['bbox'][1] > baseline:
+                    break
+                wrapped += 1
+            if not 2 <= wrapped <= 4 or wrapped == len(rows):
+                continue
+            last = rows[wrapped - 1]
+            following = fitz.Rect(rows[wrapped]['bbox'])
+            if (abs(last['spans'][0]['origin'][1] - baseline) > .3 * size
+                    or not a.x0 - .5 * size <= following.x0 <= a.x1
+                    or following.y0 <= r.y1 or following.y0 - r.y1 > size):
+                continue
+            matches.setdefault(id(target), []).append((wrapped, list(lines[0]['bbox']), {
+                'page': page.number + 1, 'rect': list(r), 'text': letter, 'chars': [source_char]}))
+    claims = [values[0][1] for values in matches.values() if len(values) == 1]
+    return {target: values[0] for target, values in matches.items()
+            if len(values) == 1 and claims.count(values[0][1]) == 1}
+
+
 def _join_inline_fragments(blocks):
     """合并被 PDF 拆块的单一正文行，避免中线排序把谓语移到别的段落。
 
@@ -1694,6 +2290,85 @@ def _join_inline_fragments(blocks):
                         id=segment_id(json.dumps([left['page'], rect, value], ensure_ascii=False)))
             remaining.remove(right)
             break
+    return remaining
+
+
+def _split_table_unit_parts(left, right):
+    """核对被上标拆成原生块的表题，以原字符构造不可拆分的单位锚点。"""
+    tail = left['parts'][-1]
+    # 只涵盖登记的科学单位符号、单个负指数，以及明确闭合的括注。
+    unit = re.search(r'\((?:W|MW|J|g|kg|mol|µmol|μmol|Pa|K)\s+(?:k?m|[cm]m|s|h|d)$', tail['text'])
+    if unit is None or tail['fixed'] or len(right['parts']) < 3:
+        return None
+    script, prose = right['parts'][:2]
+    if (not script['fixed'] or script.get('strokes') or script.get('source_url')
+            or prose['fixed'] or not re.fullmatch(r'[−-][1-9][0-9]?\)', script['text'])
+            or not re.match(r'^\.\s+[A-Z]', prose['text']) or prose['bold'] != tail['bold']):
+        return None
+    start = unit.start()
+    before, base = tail['chars'][:start], tail['chars'][start:]
+    exponent = script['chars']
+    if (not ''.join(c['text'] for c in before).strip() or ''.join(c['text'] for c in base) != unit[0]
+            or ''.join(c['text'] for c in exponent) != script['text']):
+        return None
+    size, baseline = tail['size'], tail['baseline']
+    a, b = fitz.Rect(left['rect']), fitz.Rect(right['rect'])
+    # 字序、原点、字号与紧邻墨迹共同区分同一物理行和偶然并排的另一块。
+    if (not .45*size <= script['size'] <= .85*size or abs(prose['size']-size) > .1
+            or any(abs(p['baseline']-baseline) > .06*size for p in left['parts'])
+            or any(abs(c['origin'][1]-baseline) > .06*size for c in (*base, exponent[-1]))
+            or any(not .18*size <= baseline-c['origin'][1] <= .65*size for c in exponent[:-1])
+            or abs(prose['baseline']-baseline) > .06*size
+            or any(not -.06*size <= q['rect'][0]-p['rect'][2] <= .15*size
+                   for p, q in zip(base+exponent, base[1:]+exponent+[prose]))
+            or not a.x0 <= b.x0 <= a.x0+2*size
+            or not any(.85*size < p['baseline']-baseline < 1.65*size and abs(p['rect'][0]-b.x0) < .06*size
+                       for p in right['parts'][2:] if not p['fixed'])):
+        return None
+    # 保留原字形原点和全部字符，包括括号与单位间的原空格。作为一个
+    # 锚点重放，换行时也不能拆开量纲符号和上标。
+    prefix = {**tail, 'text': tail['text'][:start], 'chars': before,
+              'rect': [*tail['rect'][:2], before[-1]['rect'][2], tail['rect'][3]]}
+    anchor = {**script, 'text': unit[0]+script['text'], 'chars': base+exponent,
+              'rect': list(fitz.Rect(base[0]['rect']) | fitz.Rect(script['rect'])),
+              'size': size, 'baseline': baseline, 'scripted_table_unit': True}
+    return [*left['parts'][:-1], prefix, anchor, *right['parts'][1:]]
+
+
+def _join_split_table_units(blocks, protected):
+    """合并唯一原表上方的同行表题和上标所在续写块，保护区坐标保持原样。"""
+    remaining = list(blocks)
+    for left in blocks:
+        if (left['kind'] != 'caption' or left.get('local_rotation') or not left['parts']
+                or not re.match(r'^Table\s+\d+\s*[.:]\s+', left['text'])):
+            continue
+        page = left['page']
+        peers = [b for b in remaining if b is not left and b['page'] == page]
+        page_protected = [r for r in protected if r['page'] == page]
+        matches = []
+        for right in peers:
+            if right['kind'] != 'caption' or right.get('local_rotation') or not right['text'].startswith(('−', '-')):
+                continue
+            parts = _split_table_unit_parts(left, right)
+            if parts is None:
+                continue
+            box = fitz.Rect(left['rect']) | fitz.Rect(right['rect'])
+            size = left['parts'][-1]['size']
+            tables = [r['rect'] for r in page_protected if r['kind'] == 'table']
+            # 同一物理表的上外缘紧邻并横跨表头。有其他内容或保护对象
+            # 穿过合成框时，继续原本的独立排版。
+            if sum(abs(r[0]-box.x0) < size and r[2] >= box.x1-.2*size
+                   and 0 <= r[1]-box.y1 < size for r in tables) != 1:
+                continue
+            if any(box.intersects(fitz.Rect(r['rect'])) for r in [*page_protected, *peers] if r is not right):
+                continue
+            matches.append((right, list(box), parts))
+        if len(matches) == 1:
+            right, rect, parts = matches[0]
+            value = left['text'] + right['text']
+            left.update(rect=rect, text=value, parts=parts,
+                        id=segment_id(json.dumps([page, rect, value], ensure_ascii=False)))
+            remaining.remove(right)
     return remaining
 
 
@@ -1897,7 +2572,7 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False, scripted_ov
                     detach(number, selected, [drawing], bounds)
                     used.update(id(e[2]) for e in selected)
             for formula in [b for b in blocks if b['page'] == number and b['kind'] == 'formula'
-                            and '=' in b['text']]:
+                            and '=' in b['text'] and not b.get('native_indexed_fraction')]:
                 members = [e for e in entries if e[0] is formula]
                 equals = next((e for e in members if semantic(e[2]) == '='), None)
                 if equals is None:
@@ -2026,7 +2701,8 @@ def _preserve_vector_math(source, blocks, *, filled_fractions=False, scripted_ov
     return protected
 
 
-def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 10, frontmatter_after_cover: int = 4, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 5, middle_dot_names: bool = True, publisher_layout: int = 4, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 8, script_geometry: int = 11, author_details: bool = True, inline_fragments: int = 3, rotated_table_labels: bool = True, native_inline_math: int = 6, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 2, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
+def extract_layout(source: Path, detections: list[dict] | None = None, *, paragraph: bool = False, ocr_dir: Path | None = None, journal_adapt: bool = True, journal_rules_version: int = JOURNAL_RULES_VERSION, section_boundaries: bool = True, reference_line_starts: bool = True, content_geometry: bool = True, corpus_evidence: bool = True, symbol_revision: int = 11, frontmatter_after_cover: int = 5, publisher_font_styles: bool = True, spacing_revision: int = 3, extended_citations: int = 5, middle_dot_names: bool = True, publisher_layout: int = 5, italic_words: bool = True, formula_openers: bool = True, dash_lists: bool = True, spaced_names: bool = True, vector_fractions: bool = True, fraction_labels: bool = True, fraction_structure: bool = True, short_prose: bool = True, ligature_prose: bool = True, binomial_tails: bool = True, reading_structure: int = 10, script_geometry: int = 12, author_details: bool = True, inline_fragments: int = 4, rotated_table_labels: bool = True, native_inline_math: int = 7, backmatter_structure: bool = True, scientific_identifiers: int = 3, url_groups: int = 4, native_prose_recovery: bool = True, wide_math_hats: bool = True, wrapped_run_in_headings: bool = True, raster_figure_captions: bool = True, rotated_table_captions: bool = True, filled_rotated_table_captions: bool = True, acknowledgment_sidebars: bool = True, horizontal_table_footnotes: int = 2, split_table_titles: bool = True, scripted_table_units: bool = True,
+                   figure_caption_continuations: bool = True, ams_author_metadata: bool = True, jcli_author_metadata: bool = True, caption_space=None, page_progress: Callable[[int, int], None] | None = None) -> dict:
     """收集所有可见文本块，自动分类并形成跨区域逻辑段落断点。
 
     图表矩形与书目通过源文几何提取；扫描页/旋转文字不猜测性 OCR。
@@ -2040,6 +2716,11 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
         source = caption_space.path
         detections = caption_space.upright_detections(detections)
     corpus_evidence = corpus_evidence and paragraph
+    native_prose_recovery = native_prose_recovery and paragraph
+    split_table_titles = split_table_titles and native_prose_recovery
+    raster_figure_captions = raster_figure_captions and paragraph
+    wide_math_hats = wide_math_hats and corpus_evidence
+    wrapped_run_in_headings = wrapped_run_in_headings and paragraph
     ligature_prose = paragraph and italic_words and short_prose and ligature_prose
     binomial_tails = ligature_prose and binomial_tails
     greek_variants = paragraph and symbol_revision >= 1
@@ -2047,7 +2728,7 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
     blocks, protected, issues = [], [], []
     page_links = {}
     from .journals import (identify_journal, auxiliary_page, preserve_line, publisher_style_flags,
-                           royal_society_abstract_tables, csiro_front_matter)
+                           royal_society_abstract_tables, csiro_front_matter, ams_author_frontmatter, jcli_author_frontmatter)
     # 新增刊名证据与作者侧栏规则共同绑定计划版本；旧断点必须按生成时
     # 的识别路径重算，不能因升级而悄悄改变保护区域或已有译文身份。
     journal = (identify_journal(original_source, earths_future=author_details, rules_version=journal_rules_version)
@@ -2055,13 +2736,16 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
     csiro = bool(publisher_layout >= 3 and journal and journal['family'] == 'csiro')
     ecological_monographs = bool(publisher_layout >= 3 and journal and journal['name'] == 'Ecological Monographs')
     global_change_biology = bool(publisher_layout >= 3 and journal and journal['name'] == 'Global Change Biology')
+    ams_author_lines = {}
+    jcli_author_lines = {}
     reading_gutters = {}
     _, _, _, references = _reference_geometry(source, supplementary_boundary=paragraph and reading_structure,
                                                styled_boundaries=paragraph and reading_structure >= 2,
                                                visual_exclusions=[r for r in (detections or []) if r['kind'] in {'table','figure'}]
                                                if paragraph and reading_structure >= 5 else None,
                                                wiley_reference_heading=ecological_monographs,
-                                               csiro_gutters=reading_gutters if csiro else None)
+                                               csiro_gutters=reading_gutters if csiro else None,
+                                               acknowledgment_sidebars=paragraph and acknowledgment_sidebars)
     symbol_cache = {}
     # 版面计划沿用源描述符坐标，保持已有段落身份与译文缓存；只有实际
     # 删除及安全删除范围计算使用修正后的临时描述符，不能混入持久计划。
@@ -2072,6 +2756,7 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
         csiro_page, csiro_abstract, csiro_abandon, csiro_metadata = (
             csiro_front_matter(document, detections or []) if csiro else (0, None, set(), {}))
         for number, page in enumerate(document, 1):
+            page_regions = [r for r in (detections or []) if r['page'] == number]
             if page_progress is not None:
                 page_progress(number, len(document))
             page_links[number] = page.get_links()
@@ -2100,7 +2785,17 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
             visual_kinds = {'figure': 'figure', 'table': 'table', 'isolate_formula': 'formula',
                             'formula_caption': 'formula', 'figure_caption': 'caption',
                             'table_caption': 'caption', 'abandon': 'header-footer'}
-            boxes.extend({'page': number, 'rect': r['rect'], 'kind': visual_kinds[r['kind']]}
+            raw = page.get_text('rawdict')['blocks']
+            table_footnote_evidence = {}
+            if paragraph and horizontal_table_footnotes:
+                from .table_footnote import trim_table_footnotes
+                table_footnote_evidence = trim_table_footnotes(page, raw, page_regions)
+            table_bottoms = {table: bounds for table, (bounds, _) in table_footnote_evidence.items()}
+            table_footnote_lines = {note for _, note in table_footnote_evidence.values()}
+            boxes.extend({'page': number,
+                          'rect': table_bottoms.get(tuple(fitz.Rect(r['rect']) & page.rect), r['rect'])
+                          if r['kind'] == 'table' else r['rect'],
+                          'kind': visual_kinds[r['kind']]}
                          for r in (detections or []) if r['page'] == number and r['kind'] in visual_kinds
                          and not (number == csiro_page and r['kind'] == 'abandon' and tuple(r['rect']) in csiro_abandon))
             # PDF 允许图片外框超出 CropBox；可见保护区域必须裁切到页面。
@@ -2109,8 +2804,14 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                      if not (fitz.Rect(box['rect']) & page.rect).is_empty]
             if paragraph:
                 boxes = [b for b in boxes if b['kind'] != 'formula' or not _list_marker_box(page, b)]
-            figure_regions = [fitz.Rect(r['rect']) for r in (detections or [])
-                              if r['page'] == number and r['kind'] in {'figure', 'table'}]
+            trimmed = _trim_raster_figure_captions(page, raw, page_regions, images) if raster_figure_captions else {}
+            if trimmed:
+                boxes = [{**b, 'rect': trimmed.get(tuple(b['rect']), b['rect'])} if b['kind'] == 'figure' else b
+                         for b in boxes]
+            # 分类、图注续行排除和之后的安全排字使用同一条图框底边。
+            figure_regions = [fitz.Rect((trimmed if r['kind'] == 'figure' else table_bottoms).get(
+                                            tuple(fitz.Rect(r['rect']) & page.rect), r['rect']))
+                              for r in page_regions if r['kind'] in {'figure', 'table'}]
             for region in (detections or []):
                 if region['page'] != number or region['kind'] != 'plain text':
                     continue
@@ -2189,7 +2890,10 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     boxes = [piece for box in boxes for piece in (
                         [{**box, 'rect': list(r)} for r in writing_rectangles(box['rect'], holes)]
                         if box['kind'] == 'header-footer' else [box])]
-            protected.extend(b for b in boxes if not paragraph or b['kind'] != 'caption')
+            if paragraph and figure_caption_continuations:
+                boxes = _recover_figure_caption_continuations(
+                    page, raw, boxes, (b for b in blocks if b['page'] == number - 1),
+                    (r for r in protected if r['page'] == number - 1))
             # 同一坐标可能有不可见OCR层与可见文字重叠：只有全部绘制记录
             # 都不着色才认定为非打印对象，不能因一份隐藏副本而排除可见正文。
             paint = {}
@@ -2197,7 +2901,19 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                 hidden = span['type'] == 3 or span['opacity'] == 0
                 for code, _, origin, _ in span['chars']:
                     paint.setdefault((code, round(origin[0], 3), round(origin[1], 3)), []).append(hidden)
-            raw = page.get_text('rawdict')['blocks']
+            split_title_lines = set()
+            if native_prose_recovery:
+                boxes, split_title_lines = _recover_table_titles(page, raw, boxes, page_regions,
+                                                                  split_titles=split_table_titles)
+            rotated_rows = {}
+            protected_boxes = boxes
+            if paragraph and rotated_table_captions:
+                from .rotated_caption import fill_table_title_apertures, rotated_table_bands
+                rotated_rows, table_strokes = rotated_table_bands(page, boxes, filled=filled_rotated_table_captions)
+                protected_boxes = fill_table_title_apertures(boxes, rotated_rows)
+                protected.extend({'page': number, 'rect': list(rect), 'kind': 'table'}
+                                 for rect in table_strokes)
+            protected.extend(b for b in protected_boxes if not paragraph or b['kind'] != 'caption')
             if publisher_font_styles and paragraph and journal and (journal['family'] == 'asce' or
                     reading_structure >= 2 and journal['family'] == 'science'):
                 # ASCE 的 AdvOT 子集字体 .BI / .B / .I 明示字重，但 PDF flags
@@ -2229,7 +2945,11 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                                              reviewed_brackets=symbol_revision >= 5, reviewed_decimals=symbol_revision >= 6,
                                              reviewed_type1=symbol_revision >= 7, reviewed_overlays=symbol_revision >= 8,
                                              reviewed_micro_sign=symbol_revision >= 9,
-                                             reviewed_spacing_accents=symbol_revision >= 10)
+                                             reviewed_spacing_accents=symbol_revision >= 10,
+                                             reviewed_inline_math=symbol_revision >= 11)
+                    if wide_math_hats:
+                        from .source_symbols import restore_wide_math_hats
+                        restore_wide_math_hats(page, raw, symbol_cache)
             if paragraph and vector_fractions and native_inline_math >= 5:
                 from .source_fractions import mark_inline_fractions
                 mark_inline_fractions(page, raw)
@@ -2253,11 +2973,21 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
             text_blocks = []
             if paragraph and backmatter_structure:
                 raw = [piece for native in raw for piece in _definition_rows(native)]
+            if wrapped_run_in_headings:
+                raw = [piece for native in raw for piece in _split_wrapped_run_in_heading(native)]
+            if paragraph and inline_fragments >= 4:
+                raw = _join_scripted_prose_blocks(raw, boxes)
+            if number == 1 and ams_author_metadata and journal and journal['family'] == 'ams':
+                ams_author_lines = ams_author_frontmatter(raw, page.rect)
+            if paragraph and number == 1 and jcli_author_metadata:
+                jcli_author_lines = jcli_author_frontmatter(raw, page.rect)
+            drop_caps = _native_drop_caps(page, raw, page_regions, paint, symbol_cache) if native_prose_recovery else {}
             global_change_orcid = (_global_change_biology_orcid(page, raw, orcid_links)
                                    if global_change_biology else set())
             for native_index, native in enumerate(raw):
                 if not native.get('lines'):
                     continue
+                drop_cap = drop_caps.get(id(native))
                 # 姓名与网址可能同基线但属于独立原生行，在后续合并前核对链接。
                 orcid_reason = _ecological_monographs_orcid(native, orcid_links) if ecological_monographs else None
                 if native_index in global_change_orcid:
@@ -2338,6 +3068,12 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     covers = [box for box in boxes if classification_rect.get_area() > 0 and
                               (classification_rect & fitz.Rect(box['rect'])).get_area() / classification_rect.get_area() > .5]
                     role = covers[0]['kind'] if covers else 'body'
+                    rotation_band = rotated_rows.get(tuple(line['bbox']))
+                    if rotation_band and (role in {'body', 'caption'} or
+                                          role == 'table' and 'background_rect' in rotation_band):
+                        role = 'caption'
+                    else:
+                        rotation_band = None
                     if native.get('_definition_symbol'):
                         role = 'table'
                     if (paragraph and rotated_table_labels and role == 'body' and
@@ -2362,8 +3098,9 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                             role = 'formula'
                     # 检测器可能把图上沿的面板标题同时标成图注。没有明确
                     # Figure/Table 标签、且全部字符基线位于图内时保留原图；
-                    # 不扩大图框，不把图外无标签图注一概排除。
-                    if role == 'caption' and paragraph:
+                    # 由原生表号与表头分隔线确认的独立题名随表号组成图表题。
+                    if role == 'caption' and paragraph and tuple(line['bbox']) not in split_title_lines and (
+                            rotation_band is None or 'background_rect' not in rotation_band):
                         line_text = ''.join(c['c'] for s in line['spans'] for c in s['chars'])
                         origins = [c['origin'] for s in line['spans'] for c in s['chars']
                                    if not c['c'].isspace()]
@@ -2375,7 +3112,9 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                         role = 'preserve'
                     reason = _nonprinting_line(page, line, paint) if role == 'body' else None
                     journal_reason = preserve_line(journal, page, line, cover_reason, publication_labels=reading_structure >= 2) if journal else None
-                    reason = author_reason or journal_reason or reason
+                    ams_reason = (ams_author_lines.get(tuple(lr)) or jcli_author_lines.get(tuple(lr))
+                                  if number == 1 else None)
+                    reason = author_reason or ams_reason or journal_reason or reason
                     if reason:
                         role = 'preserve'
                     # 同一个 PDF 文本块可能先有两行大号粗体章节标题，再接
@@ -2392,13 +3131,17 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                                (abs(split[-1]['_style'][0] - style[0]) > .6 or split[-1]['_style'][1] != style[1]
                                 or reading_structure >= 4 and style[1] and split[-1]['_style'][2] != style[2]))
                     paragraph_break = False
-                    if paragraph and split and role == 'body' and not caption_pattern.match(native_text):
+                    if (paragraph and split and role == 'body' and not caption_pattern.match(native_text)
+                            and not (drop_cap and index < drop_cap[0])):
                         from .paragraph_layout import starts_paragraph
                         paragraph_break = starts_paragraph(native['lines'], split[-1]['lines'], line, dash_lists=dash_lists,
                                                            structured_headings=reading_structure >= 2, number_series=reading_structure >= 6)
-                    if not split or paragraph_break or index in list_starts or split[-1]['_role'] != role or split[-1]['_reason'] != reason or changed:
+                    if (not split or paragraph_break or index in list_starts or split[-1]['_role'] != role
+                            or split[-1]['_reason'] != reason or split[-1].get('_rotation_band') != rotation_band or changed):
                         split.append({'lines': [], 'bbox': list(lr), '_role': role, '_style': style,
-                                      '_reason': reason, '_list_start': index in list_starts,
+                                      '_reason': reason, '_list_start': index in list_starts, '_rotation_band': rotation_band,
+                                      **({'_drop_cap': drop_cap} if index == 0 and role == 'body' and drop_cap else {}),
+                                      **({'_scripted_prose': True} if role == 'body' and native.get('_scripted_prose') else {}),
                                       **({'definition_row': f"{number}:{native['_definition_row']}",
                                           'definition_right': native['_definition_right']}
                                          if '_definition_row' in native else {})})
@@ -2407,6 +3150,7 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                 text_blocks.extend(split)
             if not text_blocks:
                 issues.append(f'第{number}页没有可提取正文，请核对扫描页或纯图页')
+            page_start = len(blocks)
             for block in text_blocks:
                 rect = fitz.Rect(block['bbox'])
                 value = _plain(' '.join(''.join(c['c'] for s in l['spans'] for c in s['chars'])
@@ -2457,6 +3201,11 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                         and len(words) > 8 and sum(w[0].isupper() for w in words) / len(words) > .8):
                     kind = 'preserve'
                 parts = _parts(block, number, page_links[number], paragraph=paragraph, greek_variants=greek_variants, extended_citations=paragraph and extended_citations, italic_words=paragraph and italic_words, short_prose=paragraph and short_prose, ligature_prose=ligature_prose, binomial_tails=binomial_tails, script_geometry=paragraph and script_geometry, scientific_identifiers=scientific_identifiers, inline_fragments=paragraph and inline_fragments)
+                wrapped_heading = (kind == 'body' and len(block['lines']) == 2 and
+                                   all(line.get('_heading_wrap') for line in block['lines']) and
+                                   not any(part['fixed'] for part in parts))
+                if wrapped_heading:
+                    value = value.replace('- ', '', 1)
                 if detached_soft_hyphen:
                     # 排印空格可能把原生行框撑满整栏，保护范围应使用连字符本身的字框。
                     marker = next((char for part in parts for char in part['chars']
@@ -2510,13 +3259,39 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                                'list_start': block['_list_start'],
                                'preserve_reason': block['_reason'],
                                'italic': all(s['flags'] & 2 for l in block['lines'] for s in l['spans']),
-                               'heading': bool(appendix_heading or paragraph and re.match(r'^[a-z]\.\s+[A-Z]', value) and
+                               'heading': bool(wrapped_heading or appendix_heading or paragraph and re.match(r'^[a-z]\.\s+[A-Z]', value) and
                                    all(s['flags'] & 2 for l in block['lines'] for s in l['spans']) or
                                    paragraph and publisher_layout and journal and journal['family'] == 'asce'
                                    and kind == 'body' and value in {'Results', 'Discussion', 'Conclusions'}),
+                               **({'wrapped_run_in_heading': True} if wrapped_heading else {}),
+                               **({'_scripted_prose': True} if kind == 'body' and block.get('_scripted_prose') else {}),
+                               **({'horizontal_table_footnote': True}
+                                  if horizontal_table_footnotes >= 2 and kind == 'body' and
+                                  len(block['lines']) == 1 and tuple(block['lines'][0]['bbox']) in table_footnote_lines
+                                  else {}),
                                'page_width': page.rect.width,
+                               **({'local_rotation': block['_rotation_band']}
+                                  if kind == 'caption' and block['_rotation_band'] is not None else {}),
+                               **({'_drop_cap': block['_drop_cap']} if kind == 'body' and '_drop_cap' in block else {}),
                                **({key: block[key] for key in ('definition_row', 'definition_right')}
                                   if 'definition_row' in block else {})})
+            if drop_caps:
+                caps = {(tuple(b['rect']), b['text']): b for b in blocks[page_start:]
+                        if b['kind'] == 'formula' and len(b['parts']) == 1 and not b['parts'][0]['fixed']}
+                absorbed_caps = set()
+                for body in blocks[page_start:]:
+                    drop_cap = body.pop('_drop_cap', None)
+                    if drop_cap is None:
+                        continue
+                    _, raw_rect, part = drop_cap
+                    cap = caps.get((tuple(raw_rect), part['text']))
+                    if cap is None:
+                        continue
+                    body['drop_cap'] = part
+                    body['text'] = part['text'] + body['text']
+                    body['id'] = segment_id(json.dumps([number, body['rect'], body['text']], ensure_ascii=False))
+                    absorbed_caps.add(cap['id'])
+                blocks[page_start:] = [b for b in blocks[page_start:] if b['id'] not in absorbed_caps]
     if corpus_evidence:
         # PDF 可把行内分式的横线和分母另写成原生块。分子已作为行内
         # 锚点时，必须一起删除/重放这些紧贴的数学片段；否则固定横线的
@@ -2577,6 +3352,8 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                 break
     if paragraph and inline_fragments:
         blocks = _join_inline_fragments(blocks)
+    if paragraph and scripted_table_units:
+        blocks = _join_split_table_units(blocks, protected)
     if global_change_biology:
         gutter = _wiley_front_matter(blocks)
         if gutter is not None:
@@ -2592,12 +3369,16 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                            asce_credentials=publisher_layout and journal and journal['family'] == 'asce',
                            spaced_names=spaced_names, pipe_names=reading_structure,
                            accented_names=paragraph and frontmatter_after_cover >= 3,
-                           surname_particles=paragraph and frontmatter_after_cover >= 4)
+                           surname_particles=paragraph and frontmatter_after_cover >= 4,
+                           centered_affiliations=frontmatter_after_cover >= 5)
+    if paragraph and publisher_layout >= 5 and journal and journal['family'] == 'copernicus':
+        _preserve_copernicus_numbered_affiliations(blocks, first_article)
     _preserve_auxiliary_sections(blocks, paragraph=paragraph,
         visual_boundaries=paragraph and reading_structure >= 5,
         frontiers_sidebar_page=first_article if paragraph and reading_structure >= 5
         and journal and journal['family'] == 'frontiers' else None,
-        royal_society=paragraph and publisher_layout >= 2 and journal and journal['family'] == 'royal-society')
+        royal_society=paragraph and publisher_layout >= 2 and journal and journal['family'] == 'royal-society',
+        local_affiliations=_first_page_affiliation_ids(blocks, first_article) if native_prose_recovery else ())
     if paragraph and author_details:
         _preserve_author_sidebars(blocks, first_article)
     if paragraph:
@@ -2615,13 +3396,19 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                                   pipe_headings=reading_structure, structured_headings=reading_structure >= 2,
                                   appendix_captions=reading_structure >= 3, heading_styles=reading_structure >= 4,
                                   backmatter_structure=backmatter_structure, math_closures=native_inline_math >= 2,
-                                  number_series=reading_structure >= 6)
+                                  number_series=reading_structure >= 6,
+                                  centered_appendix_headings=reading_structure >= 9,
+                                  scripted_caption_wraps=reading_structure >= 10)
+        if rotated_table_captions:
+            from .rotated_caption import group_rotated_captions
+            groups = group_rotated_captions(blocks, groups)
         if extended_citations >= 2:
             groups = _protect_group_citations(blocks, groups, extended_citations)
         if url_groups:
             for block in blocks:
                 if block['kind'] in {'body', 'caption'}:
-                    identify_url_fragments(block['parts'], page_links[block['page']])
+                    identify_url_fragments(block['parts'], page_links[block['page']],
+                                           printed_hyphens=url_groups >= 3, split_schemes=url_groups >= 4)
         if caption_space is not None:
             caption_space.check_plan_scope(blocks, groups)
         return {'schema': 2, **({'journal': journal} if journal else {}),
@@ -2634,6 +3421,18 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                 **({'script_geometry_revision': int(script_geometry)} if script_geometry else {}),
                 **({'author_details_revision': 1} if author_details else {}),
                 **({'inline_fragment_revision': int(inline_fragments)} if inline_fragments else {}),
+                **({'native_prose_recovery_revision': 1} if native_prose_recovery else {}),
+                **({'split_table_title_revision': 1} if split_table_titles else {}),
+                **({'scripted_table_unit_revision': 1} if scripted_table_units else {}),
+                **({'raster_figure_caption_revision': 1} if raster_figure_captions else {}),
+                **({'figure_caption_continuation_revision': 1} if figure_caption_continuations else {}),
+                **({'ams_author_metadata_revision': 1} if ams_author_lines else {}),
+                **({'jcli_author_metadata_revision': 1} if jcli_author_lines else {}),
+                **({'horizontal_table_footnote_revision': int(horizontal_table_footnotes)} if horizontal_table_footnotes else {}),
+                **({'wide_math_hat_revision': 1} if wide_math_hats else {}),
+                **({'wrapped_run_in_heading_revision': 1} if wrapped_run_in_headings else {}),
+                **({'local_rotated_table_revision': 2 if filled_rotated_table_captions else 1}
+                   if rotated_table_captions else {}),
                 **({'rotated_table_label_revision': 1} if rotated_table_labels else {}),
                 **({'backmatter_structure_revision': 1} if backmatter_structure else {}),
                 **({'native_inline_math_revision': int(native_inline_math)} if native_inline_math and vector_fractions else {}),
@@ -2651,6 +3450,7 @@ def extract_layout(source: Path, detections: list[dict] | None = None, *, paragr
                     2 if fraction_labels else 1} if vector_fractions else {}),
                 **({'grouping_revision': 2} if section_boundaries else {}),
                 **({'reference_revision': 2} if reference_line_starts else {}),
+                **({'reference_sidebar_revision': 1} if paragraph and acknowledgment_sidebars else {}),
                 **({'geometry_revision': 2} if content_geometry else {}),
                 **({'evidence_revision': 1, 'watermarks': [
                     {'page': n, 'text': value['text'], 'sha256': value['sha256']}
@@ -2698,6 +3498,7 @@ def load_plan(source: Path, path: Path, detections: list[dict] | None = None, *,
                             journal_rules_version=plan.get("journal", {}).get("rules_version", 1),
                             section_boundaries=plan.get('grouping_revision') == 2,
                             reference_line_starts=plan.get('reference_revision') == 2,
+                            acknowledgment_sidebars=plan.get('reference_sidebar_revision') == 1,
                             content_geometry=plan.get('geometry_revision') == 2,
                             corpus_evidence=plan.get('evidence_revision') == 1,
                             symbol_revision=plan.get('symbol_revision', 0),
@@ -2706,7 +3507,7 @@ def load_plan(source: Path, path: Path, detections: list[dict] | None = None, *,
                             extended_citations=plan.get('citation_revision', 0),
                             spacing_revision=plan.get('spacing_revision', 0),
                             middle_dot_names=plan.get('author_separator_revision') == 1,
-                            publisher_layout=publisher_revision if publisher_revision in (1, 2, 3, 4) else 0,
+                            publisher_layout=publisher_revision if publisher_revision in (1, 2, 3, 4, 5) else 0,
                             italic_words=plan.get('prose_revision') in {1, 2, 3, 4},
                             short_prose=plan.get('prose_revision') in {2, 3, 4},
                             ligature_prose=plan.get('prose_revision') in {3, 4},
@@ -2719,11 +3520,23 @@ def load_plan(source: Path, path: Path, detections: list[dict] | None = None, *,
                             fraction_structure=plan.get('vector_fraction_revision') == 3,
                             reading_structure=plan.get('reading_structure_revision', 0),
                             scientific_identifiers=plan.get('scientific_identifier_revision', 0),
-                            url_groups=(plan['url_group_revision'] if plan.get('url_group_revision') in {1, 2} else 0),
+                            url_groups=(plan['url_group_revision'] if plan.get('url_group_revision') in {1, 2, 3, 4} else 0),
                             script_geometry=plan.get('script_geometry_revision', 0),
                             author_details=plan.get('author_details_revision') == 1,
                             inline_fragments=plan.get('inline_fragment_revision', 0),
+                            native_prose_recovery=plan.get('native_prose_recovery_revision') == 1,
+                            split_table_titles=plan.get('split_table_title_revision') == 1,
+                            scripted_table_units=plan.get('scripted_table_unit_revision') == 1,
+                            raster_figure_captions=plan.get('raster_figure_caption_revision') == 1,
+                            figure_caption_continuations=plan.get('figure_caption_continuation_revision') == 1,
+                            ams_author_metadata=plan.get('ams_author_metadata_revision') == 1,
+                            jcli_author_metadata=plan.get('jcli_author_metadata_revision') == 1,
+                            horizontal_table_footnotes=plan.get('horizontal_table_footnote_revision', 0),
+                            wide_math_hats=plan.get('wide_math_hat_revision') == 1,
+                            wrapped_run_in_headings=plan.get('wrapped_run_in_heading_revision') == 1,
                             rotated_table_labels=plan.get('rotated_table_label_revision') == 1,
+                            rotated_table_captions=plan.get('local_rotated_table_revision') in {1, 2},
+                            filled_rotated_table_captions=plan.get('local_rotated_table_revision') == 2,
                             native_inline_math=plan.get('native_inline_math_revision', 0),
                             backmatter_structure=plan.get('backmatter_structure_revision') == 1,
                             page_progress=page_progress)
@@ -2817,10 +3630,15 @@ def units_from_plan(plan: dict, *, paragraph: bool) -> list[dict]:
         if not ids:
             raise ValueError('逻辑分组不能为空')
         parts = []
+        source_edits = []
         for sid in ids:
             block = by_id[sid]
+            if 'drop_cap' in block:
+                source_edits.append({**block['drop_cap'], 'source_block': sid})
             for index, original_part in enumerate(block['parts']):
                 part = dict(original_part)
+                if index == 0 and 'drop_cap' in block:
+                    part['drop_cap_prefix'] = block['drop_cap']['text']
                 # 原段落的短末行也有可用栏内空白。例如 URL 后的英文句点
                 # 只有约 2 pt，但中文句号需要整字宽。允许该行最后一段使用
                 # 原段落右边界以内的空白；不扩列、不跨越公式或其他文本块。
@@ -2862,7 +3680,7 @@ def units_from_plan(plan: dict, *, paragraph: bool) -> list[dict]:
                 parts.append(part)
         if paragraph:
             from .paragraph_layout import merge_inline_parts
-            parts = merge_inline_parts(parts, join_urls=plan.get('url_group_revision') in {1, 2})
+            parts = merge_inline_parts(parts, join_urls=plan.get('url_group_revision') in {1, 2, 3, 4})
             if names:
                 parts = join_citation_surnames(parts, names)
         source_parts, slots, anchors = [], [[]], []
@@ -2878,7 +3696,10 @@ def units_from_plan(plan: dict, *, paragraph: bool) -> list[dict]:
                 # 证明每个正文字符均能安全删除，排字再避开所有保护区域。
                 slots[-1].append(part)
                 source_parts.append(part['text'])
-        if paragraph:
+        if paragraph and len(ids) == 1 and by_id[ids[0]].get('wrapped_run_in_heading'):
+            # 版面提取已经核对完整词。排字和安全删除仍使用未改写的两行字形。
+            text = by_id[ids[0]]['text']
+        elif paragraph:
             from .paragraph_layout import source_text
             text = source_text(parts, join_wrapped_identifiers=plan.get('scientific_identifier_revision', 0) >= 2,
                                observed_identifiers=observed_identifiers)
@@ -2911,10 +3732,15 @@ def units_from_plan(plan: dict, *, paragraph: bool) -> list[dict]:
                     joined.append(dict(part))
             joined_slots.append(joined)
         units.append({'id': segment_id(text), 'source': text, 'slots': joined_slots,
-                      'anchors': anchors, 'blocks': ids})
+                      'anchors': anchors, 'blocks': ids,
+                      **({'caption': True} if paragraph and all(by_id[sid]['kind'] == 'caption' for sid in ids) else {}),
+                      **({'source_edits': source_edits} if source_edits else {})})
     if paragraph:
         from .paragraph_layout import attach_frames
         attach_frames(units, plan)
+        for unit in units:
+            if rotation := by_id[unit['blocks'][0]].get('local_rotation'):
+                unit['local_rotation'] = rotation
     return units
 
 
@@ -3037,6 +3863,9 @@ def fit_unit(unit: dict, target: str, font: fitz.Font, min_size: float | None,
     不强迫把中文语序挪过固定引用。若无法在锚点之间容纳译文，等待可验证的自动恢复；
     不移动公式、不截断译文、不把溢出称为已解决。
     """
+    if 'local_rotation' in unit:
+        from .rotated_caption import local_caption_placements
+        return local_caption_placements(unit, target, font, min_size, bold_font)
     if 'frames' in unit:
         from .paragraph_layout import fit_paragraph
         return fit_paragraph(unit, target, font, min_size, bold_font)
@@ -3108,6 +3937,49 @@ def fit_unit(unit: dict, target: str, font: fitz.Font, min_size: float | None,
                      f'锚点间区域 {chunk_index + 1} 尚余 {len("".join(rest))} 字符；保留断点等待修正')
 
 
+def _verify_white_text_fringe(source, page, editable, before, after, difference, scale):
+    """用原字形在白底上的精确 RGB 重放确认透明掩模漏掉的渐淡像素。"""
+    from .font_geometry import source_anchor_ink_rectangles, source_anchor_masks
+    from .safe_text import fixed_characters
+
+    pale, white = (254, 254, 254), (255, 255, 255)
+    bounds = difference.getbbox()
+    left, top, right, bottom = bounds
+    changed = []
+    for y in range(top, bottom):
+        for x in range(left, right):
+            point = x, y
+            if any(difference.getpixel(point)):
+                if before.getpixel(point) != pale or after.getpixel(point) != white:
+                    return False
+                changed.append(point)
+
+    footprint = fitz.Rect(*(edge / scale for edge in bounds))
+    intersecting = {index: kind for index, (kind, box) in enumerate(page.get_bboxlog())
+                    if kind != 'ignore-text' and footprint.intersects(box)}
+    if set(intersecting.values()) != {'fill-text'}:
+        return False
+    regions = [part for part in editable if part['page'] == page.number + 1 and fixed_characters(part)]
+    allowed = {(ord(char['text']), tuple(char['origin'])) for part in regions
+               for char in fixed_characters(part) if len(char['text']) == 1}
+    retained = [{'text': chr(code), 'origin': origin, 'rect': box}
+                for span in page.get_texttrace() if span['seqno'] in intersecting
+                for code, gid, origin, box in span['chars']
+                if gid >= 0 and not chr(code).isspace() and (code, origin) not in allowed]
+    if retained:
+        # 判断未翻译字形使用原轮廓，而非推进框，避免放行相邻斜体的墨迹。
+        ink = source_anchor_ink_rectangles(page, retained, {})
+        margin = 1 / scale
+        if not ink or any((box + (-margin, -margin, margin, margin)).intersects(footprint) for box in ink):
+            return False
+    # MuPDF 在白底绘制时可产生 RGB 254，但同一点透明 alpha 量化为 0。
+    # 仅承认同一原字形在同一白底的精确值，仍拒绝新增墨迹、移动和改色。
+    replay, _ = source_anchor_masks(source, regions, scale=scale,
+                                    allow_blank_soft_hyphen=True, on_white=True)
+    mask = replay.get(page.number + 1)
+    return mask is not None and all(mask.getpixel(p) == pale for p in changed)
+
+
 def verify_unchanged(source: Path, candidate: Path, editable: list[dict], *, scale: int = 2, expected_links: dict | None = None) -> dict:
     """比较每页所有非正文像素，并核对链接与页框，不用对象数量冒充内容相同。
 
@@ -3157,7 +4029,7 @@ def verify_unchanged(source: Path, candidate: Path, editable: list[dict], *, sca
                 if number in body_masks:
                     ink = body_masks[number].point(lambda value: 255 if value else 0)
                     diff.paste((0, 0, 0), mask=ink)
-                if diff.getbbox():
+                if diff.getbbox() and not _verify_white_text_fringe(source, a, editable, left, right, diff, scale):
                     from .diagnostics import LocatedError
                     region = [v/scale for v in diff.getbbox()]
                     # 差异区不一定属于某个句子；显示真实像素范围及该范围

@@ -27,7 +27,9 @@ PaperLocale 是一个面向学术论文的可验证保版翻译工具。它的�
 ## 已实现能力
 
 - `codex-local`：调用用户本机已登录的 Codex，仅用于可信本地环境；
+- `antigravity-local`：调用本机已登录的 Antigravity CLI；
 - `openai-api`：使用自备密钥和显式指定的模型调用 OpenAI 官方 Responses API；
+- `gemini-api`：使用自备密钥调用 Google Gemini Developer API，可选模型及该模型支持的思考强度；
 - `openai-compatible`：使用自备密钥连接兼容 Chat Completions 的接口；
 - `chatgpt-web` 人工桥接：把哈希绑定批次粘贴到 ChatGPT 网页端普通 Chat，再导入
   严格 JSON 回复；项目不登录、抓取或自动点击网页；
@@ -39,6 +41,13 @@ PaperLocale 是一个面向学术论文的可验证保版翻译工具。它的�
 - 所有页面的原文—译文并排 PNG，必须显式记录人工视觉验收。
 
 项目不会读取、复制或记录 `~/.codex/auth.json`。Codex 会员额度不会被包装成公共 API。
+
+`paperlocale provider-models --provider gemini-api` 可离线查看随 CLI 提供的 Gemini 模型及档位。实际请求由 Google Gemini Developer API 按项目权限和配额处理。
+在 macOS 翻译设置选择「Gemini API」，或在 `paperlocale run` 中指定
+`--provider gemini-api --model gemini-4-hydrogen --reasoning-effort medium`。
+密钥可由启动环境的 `GEMINI_API_KEY` 提供，也可用
+`--api-key-file /path/to/gemini-key.txt` 指定单行文本文件。密钥用于 Google
+官方接口的 HTTPS 请求头鉴权，运行清单和诊断均省略密钥。
 
 ## 领域包
 
@@ -72,14 +81,14 @@ v0.4.0 网页桥接的操作与额度边界见
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install "paperlocale[layout]==0.8.19"
+python -m pip install "paperlocale[layout]==0.8.20"
 paperlocale --version
 paperlocale domain-check atmospheric-science
 ```
 
 当前源码的 `layout` 依赖组用于整篇翻译。旧模式的安装方法见下方兼容环境说明。
 
-PaperLocale 0.8.19 保留行内公式的上下标与均值横线，让作者与年份引文旁的数据限定语参与翻译，并区分仪器名称和长度单位。整篇保版使用 BabelDOC 0.8.1 与 PyMuPDF 1.28.2。macOS 安装器为旧模式配置独立环境，使用 pdf2zh-next 2.9.0、BabelDOC 0.6.2 与 PyMuPDF 1.25.2。新任务使用大气科学术语库 2.1.6。[发行说明](docs/releases/v0.8.19.md) · [macOS 安装步骤](macos/README.md)
+PaperLocale 0.8.20 支持 Antigravity CLI 和 Gemini Developer API，Gemini 可按模型选择思考强度。整篇保版改进数学符号、原生链接、表注及窄栏排版，保留原有图表。新任务加载大气科学术语库 2.1.30。[发行说明](docs/releases/v0.8.20.md) · [macOS 安装步骤](macos/README.md)
 
 从当前源码安装时，使用 `python -m pip install ".[layout]"`。
 
@@ -411,7 +420,7 @@ paperlocale domain-check /path/to/your-domain
 
 ## 当前证据边界
 
-- 216 项单元测试不联网运行，覆盖内容合同、三种 Provider、ChatGPT 网页人工桥接、单片段批处理边界、Provider 评估、无人值守与受监督断点续跑、Codex CLI 版本漂移审计、受控源矢量重放与链尾回滚、双栏参考文献空间边界、自动误匹配显式排除、参考文献与透传映射、碎词安全审查、领域包身份、PDF 哈希绑定、图片/矢量对象门禁、受控单行/多行文字修复、页面 QA、隔离环境入口和演示产物；
+- 离线单元测试覆盖内容合同、Provider 接口（包括模拟的 Antigravity CLI 和 Gemini API）、ChatGPT 网页人工桥接、单片段批处理边界、Provider 评估、无人值守与受监督断点续跑、Codex CLI 版本漂移审计、受控源矢量重放与链尾回滚、双栏参考文献空间边界、自动误匹配显式排除、参考文献与透传映射、碎词安全审查、领域包身份、PDF 哈希绑定、图片/矢量对象门禁、受控单行/多行文字修复、页面 QA、隔离环境入口和演示产物；
 - 本地已用 `pdf2zh-next 2.9.0` 跑通合成 A4 双栏 PDF 的收集、查表重建和逐页 QA；
 - 版面兼容性夹具包含公式占位、矢量表格与嵌入图片；源文/译文均为 1 个图片对象和 8 次矢量绘制；
 - v0.3.3 两页中文文字修复夹具将 23,278,008 字节原始字体独立子集化为 22,912 字节，最终 PDF 为 19,594 字节；机器 QA 为 0 errors / 0 warnings，并已逐页视觉验收。两类夹具均为项目自有，不提交任何受版权限制的论文；

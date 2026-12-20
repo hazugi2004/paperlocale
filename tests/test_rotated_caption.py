@@ -48,7 +48,7 @@ def _source(path, *, overlapping_mark=False, body_overhang=False):
 class _OfflineCaptionProvider(TranslationProvider):
     def translate(self, segments, context):
         return [Translation(segment.id, '水位突变仍然可见。' if segment.source.startswith('jumps') else
-                            'Fig. 1 | 水分与植被响应。在整个研究期间均可观察到这些响应。')
+                            '图1 | 水分与植被响应。在整个研究期间均可观察到这些响应。')
                 for segment in segments]
 
 
@@ -87,6 +87,7 @@ class RotatedCaptionTests(unittest.TestCase):
             with fitz.open(source) as before, fitz.open(result['rendered_pdf']) as after:
                 self.assertEqual(before[0].rect, after[0].rect)
                 self.assertFalse(after[0].rotation)
+                self.assertIn('图1', after[0].get_text().replace('\n', ''))
                 self.assertIn('水分与植被响应', after[0].get_text().replace('\n', ''))
                 self.assertNotIn('throughout the study', after[0].get_text())
                 directions = {tuple(line['dir']) for block in after[0].get_text('dict')['blocks']

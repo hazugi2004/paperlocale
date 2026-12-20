@@ -10,7 +10,7 @@ from pypdf import PdfReader
 from pypdf.generic import ContentStream, DictionaryObject, FloatObject, NameObject
 from paperlocale.source_watermarks import set_page_stream
 from paperlocale.vector_precision import (restore_rectangles, restore_vector_precision,
-                                         _same_resource, _SourceFloat, _protected_text_regions)
+                                         _operations, _same_resource, _SourceFloat, _protected_text_regions)
 
 
 class VectorPrecisionTests(unittest.TestCase):
@@ -85,6 +85,36 @@ class VectorPrecisionTests(unittest.TestCase):
                 self.assertIn(b'.31287 .40698 re', fixed)
                 self.assertTrue(fixed.endswith(b' '+paint+b' Q'))
                 self.assertEqual(restore_rectangles(original, fixed), (fixed, 0))
+
+    def test_operations_preserve_original_byte_boundaries(self):
+        # 末尾注释、复杂文字与内联像素包含伪操作符，原始边界以各片段拼接位置为准。
+        pixels = b'EI re TJ%Q'
+        segments = [
+            (b'q', b'q'),
+            (b' 5 6 m', b'm'),
+            (b' % fake re Q\r\nBT', b'BT'),
+            (b'[(nested (TJ)) -2.5 <7265>]TJ', b'TJ'),
+            (b"(quote re)'", b"'"),
+            (b' ET', b'ET'),
+            (b' BI /W 10 /H 1 /BPC 8 /CS /G ID ' + pixels + b'\nEI', b'INLINE IMAGE'),
+            (b' 5 6 .31287 .40698 re', b're'),
+            (b' f', b'f'),
+            (b' Q', b'Q'),
+        ]
+        data = b''.join(segment for segment, _ in segments) + b' % trailing re'
+        expected = []
+        start = 0
+        for segment, operator in segments:
+            end = start + len(segment)
+            expected.append((operator, start, end, segment))
+            start = end
+        for include_all in (True, False):
+            with self.subTest(include_all=include_all):
+                actual = [(op, start, end, data[start:end])
+                          for _, op, start, end, _ in _operations(data, include_all=include_all)]
+                selected = [entry for entry in expected
+                            if include_all or entry[0] not in {b'm', b'INLINE IMAGE', b'f'}]
+                self.assertEqual(actual, selected)
 
     def test_strings_comments_and_inline_image_bytes_are_not_operators(self):
         fake = b'374.584 337.497 .3128662 .40698243 re'

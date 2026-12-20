@@ -7,6 +7,7 @@
 - Translate through an authenticated local Antigravity CLI or the Gemini Developer API. The Gemini API supports model-specific thinking settings and a local API key file.
 - Preserve verified native math glyphs, table rules and vector Forms, and PDF link destinations during whole-paper translation.
 - Fit translated text beside protected inline math and table edges. Recover rotated table captions, external table footnotes, and acknowledgment columns.
+- Preserve original PDF operation byte ranges with pypdf 7.3 and later.
 - Add 72 glossary entries and ship atmospheric-science glossary 2.1.30 alongside earlier published snapshots.
 - See [installation and release details](docs/releases/v0.8.20.md).
 

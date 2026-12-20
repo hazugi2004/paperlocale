@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pymupdf as fitz
 
@@ -79,9 +79,16 @@ class FilledRotatedTableTests(unittest.TestCase):
             initialize_run(source_pdf=source, run_dir=run, source_language='en', target_language='zh-CN')
             font = root / 'font.ttf'
             font.write_bytes(fitz.Font('china-s').buffer)
-            with patch('paperlocale.layout_detection.detect_regions', return_value=detections):
+            # 通过本地字体夹具进入粗体渲染分支，单测不依赖可选的 BabelDOC 或字体下载。
+            assets = Mock()
+            assets.get_font_and_metadata.return_value = (font, {})
+            with (
+                patch.dict('sys.modules', {'babeldoc.assets.assets': assets}),
+                patch('paperlocale.layout_detection.detect_regions', return_value=detections),
+            ):
                 result = run_preserved(run, provider=OfflineTitles(), domain=load_domain_pack('ecology'),
                                        plan_path=None, font_file=font, paragraph=True, generate_qa=False)
+            assets.get_font_and_metadata.assert_called_once_with('SourceHanSerifCN-Bold.ttf')
             plan = json.loads((run / 'layout_plan.json').read_text())
             units = [u for u in units_from_plan(plan, paragraph=True) if 'local_rotation' in u]
             self.assertEqual(len(units), 6)

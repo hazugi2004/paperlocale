@@ -16,7 +16,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, ContentStream, DictionaryObject,
                            FloatObject, IndirectObject, NameObject, StreamObject)
 
-from .pdf_streams import content_parsing_budget
+from .pdf_streams import content_parsing_budget, parse_positioned_content
 
 
 def _float32(value):
@@ -65,7 +65,12 @@ def _operations(data, extra=(), *, include_all=False):
 
         def append(self, operation):
             end = stream.tell()
-            if include_all or operation[1] in retained:
+            if not self.previous_end < end <= len(data):
+                raise ValueError('Cannot bind PDF operation to its original byte range')
+            operator = operation[1]
+            if include_all or operator in retained:
+                if operator != b'INLINE IMAGE' and not data.endswith(operator, self.previous_end, end):
+                    raise ValueError('Cannot bind PDF operation to its original byte range')
                 super().append(operation)
                 starts.append(self.previous_end)
                 ends.append(end)
@@ -74,7 +79,7 @@ def _operations(data, extra=(), *, include_all=False):
     parsed = ContentStream(None, None)
     parsed._operations = Operations()
     with content_parsing_budget(data):
-        parsed._parse_content_stream(stream)
+        parse_positioned_content(parsed, stream)
     ctm = (1, 0, 0, 1, 0, 0)
     stack = []
     for (args, op), start, end in zip(parsed._operations, starts, ends):

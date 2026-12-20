@@ -4,6 +4,7 @@ from io import BytesIO
 
 import pypdf
 from pypdf.generic import ContentStream
+from pypdf.generic import _data_structures as stream_syntax
 
 
 # pypdf 6.21的默认200万token会拒绝正常的密集地图：真实66MB页需约1398万。
@@ -62,3 +63,71 @@ def selected_content_operations(stream, reader, operators):
     with content_parsing_budget(data):
         parsed._parse_content_stream(BytesIO(data))
     return parsed._operations
+
+
+def parse_positioned_content(parsed, stream):
+    """解析操作数，同时使每次 append 对应真实的原始字节结束位置。"""
+    simple_token = getattr(stream_syntax, '_CONTENT_STREAM_SIMPLE_TOKEN', None)
+    if simple_token is None:
+        parsed._parse_content_stream(stream)
+        return
+
+    # pypdf 7.3 起常见 token 仅推进内存游标，不会更新流的 tell()。
+    # 复用其同一词法与对象解析规则，记录图形和文字操作的真实字节边界。
+    from pypdf._utils import read_non_whitespace, read_until_regex
+    from pypdf.errors import PdfReadError
+    from pypdf.generic import FloatObject, NameObject, NumberObject, read_object
+    from pypdf.generic._image_inline import read_inline_image
+    from pypdf.generic._utils import StreamParsingBudget
+
+    data = stream.getvalue()
+    budget = StreamParsingBudget(
+        remaining_budget=pypdf.get_configuration().stream_parsing_work_maximum_count,
+    )
+    position = 0
+    operands = []
+    while position < len(data):
+        token = simple_token.match(data, position)
+        if token is not None:
+            parsed._check_limits(parsing_budget=budget, token_decrement=1)
+            position = token.end()
+            decimal, integer, name, operator = token.groups()
+            if operator is not None:
+                stream.seek(position)
+                parsed._operations.append((operands, operator))
+                operands = []
+            elif decimal is not None:
+                operands.append(float.__new__(FloatObject, decimal))
+            elif integer is not None:
+                operands.append(int.__new__(NumberObject, integer))
+            else:
+                operands.append(NameObject(name.decode()))
+            continue
+
+        stream.seek(position)
+        first = read_non_whitespace(stream)
+        if not first:
+            break
+        if first == b'%':
+            while stream.read(1) not in (b'\r', b'\n', b''):
+                pass
+        else:
+            stream.seek(-1, 1)
+            if first.isalpha() or first in (b"'", b'"'):
+                operator = read_until_regex(
+                    stream=stream, regex=NameObject.delimiter_pattern,
+                    length=parsed._OPERATOR_LENGTH_LIMIT,
+                )
+                parsed._check_limits(parsing_budget=budget, token_decrement=2 if operator == b'BI' else 1)
+                if operator == b'BI':
+                    if operands:
+                        raise PdfReadError('Inline image operator BI must not be preceded by operands.')
+                    image = read_inline_image(content_stream=parsed, stream=stream, parsing_budget=budget)
+                    parsed._operations.append((image, b'INLINE IMAGE'))
+                else:
+                    parsed._operations.append((operands, operator))
+                    operands = []
+            else:
+                parsed._check_limits(parsing_budget=budget, token_decrement=1)
+                operands.append(read_object(stream, None, parsed.forced_encoding, parsing_budget=budget))
+        position = stream.tell()

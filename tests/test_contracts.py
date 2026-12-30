@@ -358,3 +358,17 @@ class TranslationContractTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_common_cross_discipline_uppercase_headings_are_translatable(self):
+        self.assertEqual(
+            validate_translation("ABLATION STUDY AND RELATED WORK", "消融研究与相关工作"),
+            [],
+        )
+        self.assertEqual(
+            validate_translation("ETHICS STATEMENT AND LIMITATIONS", "伦理声明与局限性"),
+            [],
+        )
+        # Real scientific acronyms in uppercase headings remain strictly protected.
+        errors = validate_translation("COMPARISON OF BERT AND GLUE BASELINES", "基线对比")
+        self.assertTrue(any("BERT" in err and "GLUE" in err for err in errors))

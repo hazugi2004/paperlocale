@@ -313,8 +313,17 @@ def standalone_units(text: str, *, exclude_dotted_initials: bool = False) -> lis
     for match in _ATOM.finditer(text):
         if match.start() in excluded:
             continue
-        if match.start() < end_seen or (match.start() and _NON_CJK_LETTER.match(text[match.start() - 1])):
+        if match.start() < end_seen:
             continue
+        if match.start():
+            previous = text[match.start() - 1]
+            # 撇号（I'm / I’m）及点分时刻缩写（a.m. / p.m.）后的字母不是独立物理单位。
+            if (_NON_CJK_LETTER.match(previous)
+                    or previous in "'’‘‛ʼ`"
+                    or (previous == "." and match.group().casefold() == "m"
+                        and match.start() >= 2 and text[match.start() - 2].casefold() in ("a", "p")
+                        and match.end() < len(text) and text[match.end()] == ".")):
+                continue
         parsed = _unit_expression(text, match.start())
         if parsed is None:
             continue
@@ -322,6 +331,9 @@ def standalone_units(text: str, *, exclude_dotted_initials: bool = False) -> lis
         # `second event` 及带限定词的 `its second year` 中 second 是序数。
         # 数值、乘除号或幂提供量纲证据，显式 `second·year` 仍按单位校验。
         fragment = text[match.start():end]
+        # 散文中的裸词 percent 自然译为“百分比/百分点”；带数值的 90 percent / 90% 仍由 find_quantities 核对。
+        if match.group().casefold() == 'percent':
+            continue
         if (re.fullmatch(r'second\s+event', fragment)
                 or re.fullmatch(r'second\s+year', fragment, re.I)
                 and re.search(r'\b(?:the|its|their|his|her|our|your)\s+$', text[:match.start()], re.I)):

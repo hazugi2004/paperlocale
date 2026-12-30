@@ -386,3 +386,13 @@ class QuantityTests(unittest.TestCase):
                 result=provider.translate([Segment('s1',source)],context)
                 self.assertEqual(result[0].target,source)
             request.assert_not_called()
+
+
+    def test_apostrophe_dotted_abbreviation_and_prose_percent_are_not_standalone_units(self):
+        from paperlocale.quantities import standalone_units
+
+        self.assertEqual(standalone_units("I'm ready at 9:00 a.m. and I’m back at 5:00 p.m."), [])
+        self.assertEqual(standalone_units("Error is expressed in percent."), [])
+        # Genuine standalone units and numeric percentages remain protected.
+        self.assertTrue(standalone_units("Length in m and time in s."))
+        self.assertTrue(find_quantities("Accuracy reached 90 percent."))
